@@ -86,8 +86,8 @@ hand. From a checkout of gpu-queue-management on the machine you ssh from
 
 - Exit 0: installed and verified. Add a row for the box to the Boxes table
   in `docs/deploying.md`, using the row the script prints.
-- Exit 1: a check failed. Read the report it prints; `docs/deploying.md`
-  explains each check.
+- Exit 1: the install or one of the checks failed. Read what it printed;
+  `docs/deploying.md` explains each check.
 - Exit 2: the box was refused before anything was installed, for example
   because it has no Python 3.11 or newer. Tell the owner and stop.
 
