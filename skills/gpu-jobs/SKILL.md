@@ -1,6 +1,6 @@
 ---
 name: gpu-jobs
-description: Use when running training, evaluation or any GPU work on this box, and when a long CPU job would otherwise block you - submit it to the queue instead of running it directly, then either wait for it or go do something else. Covers boxes with no GPU at all, and submitting to a remote box over ssh and reading the result back. Also use when you have anything to report about the queue itself - a bug, a measurement, or a proposal about how it behaves.
+description: Use when running training, evaluation or any GPU work on this box, and when a long CPU job would otherwise block you - submit it to the queue instead of running it directly, then either wait for it or go do something else. Covers boxes with no GPU at all, setting up the queue on a box that does not have it yet, and submitting to a remote box over ssh and reading the result back. Also use when you have anything to report about the queue itself - a bug, a measurement, or a proposal about how it behaves.
 ---
 
 # Running work on a shared GPU box
@@ -67,6 +67,36 @@ other:
 
 A job is killed when it runs longer than `--timeout-s`, which defaults to
 3600 seconds. Set it for anything that takes more than an hour.
+
+## A box without gpuq
+
+Not every box has the queue installed. Before you run anything on a box,
+check that it has one. The prefix is `/workspace` unless the box's row in
+the Boxes table of gpu-queue-management `docs/deploying.md` says otherwise
+(tig-adi uses `/home/adi/gpuq`):
+
+    ssh $BOX 'test -f /workspace/env.sh && . /workspace/env.sh && gpuq list >/dev/null && echo ok'
+
+If that does not print `ok`, set gpuq up before you start the work. Do not
+run the work directly over ssh in the meantime, and do not install gpuq by
+hand. From a checkout of gpu-queue-management on the machine you ssh from
+(`~/gpu-queue-management` on the laptop), on `main` and pulled:
+
+    ./deploy.sh $BOX        # probe, install, verify; safe to re-run
+
+- Exit 0: installed and verified. Add a row for the box to the Boxes table
+  in `docs/deploying.md`, using the row the script prints.
+- Exit 1: the install or one of the checks failed. Read what it printed;
+  `docs/deploying.md` explains each check.
+- Exit 2: the box was refused before anything was installed, for example
+  because it has no Python 3.11 or newer. Tell the owner and stop.
+
+The queue only runs jobs for projects declared in the box's `gpuq.toml`, and
+installing gpuq declares none. **Do not add a `[project.<name>]` block
+yourself.** A project block decides how much GitHub access the box holds,
+and anyone who can queue a job on the box can use it, so that is the
+owner's decision. Stop and ask the owner, naming the box, the project and
+its git remote. Submit only once the owner has declared it.
 
 ## Submitting to a box from another machine
 
