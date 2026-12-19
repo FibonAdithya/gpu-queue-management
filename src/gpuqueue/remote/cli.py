@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import sys
 import time
 
@@ -11,6 +12,8 @@ from ..config import ConfigError
 from ..spec import _SAFE_ID
 from .config import WakeConfig, load_wake_config
 from . import liveness
+from .notify import notify_owner
+from .owner import is_owner_repo
 from .registry import Record, Registry
 from .result import is_final, result_text
 from .ssh import Box, SshFailed
@@ -193,6 +196,45 @@ def _wait(a, cfg, reg, env, box_factory, now, sleep, alive) -> int:
     return 1 if any(f.get("state") != "done" for f in finals.values()) else 0
 
 
+def _add_project(a, cfg, reg, env, box_factory, notifier) -> int:
+    args = ["project", "add", a.name, "--remote", a.remote]
+    if a.checkout is not None:
+        args += ["--checkout", a.checkout]
+    if a.venv is not None:
+        args += ["--venv", a.venv]
+    if a.commit_artifacts:
+        args.append("--commit-artifacts")
+    prefix = a.prefix if a.prefix is not None else cfg.default_prefix
+    if not is_owner_repo(a.remote, cfg.owner):
+        remote = f". {shlex.quote(prefix + '/env.sh')} && gpuq {shlex.join(args)}"
+        _err(f"{a.remote} is not a GitHub repo of {cfg.owner}, so this will not add it. "
+             "If the owner wants it, they can run:")
+        print(f"ssh {shlex.quote(a.box)} {shlex.quote(remote)}")
+        return 2
+    session = env.get("CLAUDE_CODE_SESSION_ID")
+    if session:
+        allowed = headless_boxes(reg, session)
+        if allowed is not None and a.box not in allowed:
+            _err(f"this is a headless resume and may only use box(es): "
+                 f"{', '.join(sorted(allowed))}")
+            return 2
+    try:
+        r = box_factory(a.box, prefix, timeout_s=cfg.ssh_timeout_s).gpuq(args)
+    except SshFailed as e:
+        _err(f"{e}. The project may or may not have been added on {a.box}.")
+        return 3
+    sys.stdout.write(r.stdout or "")
+    sys.stderr.write(r.stderr or "")
+    if r.returncode in (0, 4):
+        notify = notifier or (lambda name, msg: notify_owner(cfg, name, msg))
+        outcome = "added" if r.returncode == 0 else "added, but the clone failed"
+        msg = (f"A Claude session added project {a.name} ({a.remote}) to box {a.box}: "
+               f"{outcome}.")
+        if not notify("gpuq-add-project", msg):
+            _err("could not notify the owner")
+    return r.returncode
+
+
 _USAGE = "usage: gpuq-remote submit BOX [--prefix PREFIX] -- <arguments for gpuq submit>"
 
 
@@ -238,6 +280,14 @@ def main(argv=None, *, env=os.environ, cfg: WakeConfig | None = None, box_factor
     lg.add_argument("--lines", type=int, default=None)
     wt = sub.add_parser("wait", help="wait for jobs to finish and print their results")
     wt.add_argument("jobs", nargs="+", metavar="ID", help="ID or BOX:ID")
+    ap = sub.add_parser("add-project", help="add one of the owner's own repos to a box's queue")
+    ap.add_argument("box")
+    ap.add_argument("name")
+    ap.add_argument("--remote", required=True)
+    ap.add_argument("--checkout")
+    ap.add_argument("--venv")
+    ap.add_argument("--commit-artifacts", action="store_true")
+    ap.add_argument("--prefix")
     try:
         argv = list(sys.argv[1:] if argv is None else argv)
         if argv[:1] == ["submit"]:
@@ -255,6 +305,8 @@ def main(argv=None, *, env=os.environ, cfg: WakeConfig | None = None, box_factor
         if a.cmd == "submit":
             return _submit(a, cfg, reg, env, box_factory, now,
                            cwd if cwd is not None else os.getcwd())
+        if a.cmd == "add-project":
+            return _add_project(a, cfg, reg, env, box_factory, notifier)
         if a.cmd == "wait":
             alive = session_alive or (lambda sid: liveness.session_alive(
                 sid, cfg.sessions_dir, cfg.proc_root))

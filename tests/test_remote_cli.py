@@ -480,3 +480,86 @@ def test_marking_leaves_status_the_tick_set(tmp_path):
         main(["wait", "j1"], env=ENV, cfg=cfg, box_factory=WaitBox, now=clock,
              sleep=clock.sleep, session_alive=tick_marks_box_gone)
     assert reg.get("b1", "j1", S1).status == "box_gone"
+
+
+import shlex
+
+OWN = "git@github.com:FibonAdithya/r.git"
+
+
+def run_n(argv, cfg, env=None, notifier=None):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = main(argv, env=env if env is not None else {}, cfg=cfg, box_factory=FakeBox,
+                  notifier=notifier)
+    return rc, out.getvalue(), err.getvalue()
+
+
+def test_add_project_other_owner_refused_with_command(tmp_path):
+    # catches: running the box command for a non-owner repo; an unquoted printed command
+    cfg, reg = setup(tmp_path)
+    calls = []
+    url = "https://github.com/evil/r; rm -rf x"
+    rc, out, err = run_n(["add-project", "b1", "NAME", "--remote", url, "--prefix", "/p q"],
+                         cfg, notifier=lambda n, m: calls.append((n, m)) or True)
+    assert rc == 2 and FakeBox.made == [] and calls == []
+    line = [ln for ln in out.splitlines() if ln.startswith("ssh ")][0]
+    words = shlex.split(line)
+    assert words[:2] == ["ssh", "b1"] and len(words) == 3
+    assert words[2] == ". '/p q/env.sh' && gpuq project add NAME --remote " + shlex.quote(url)
+    rc, out, _ = run_n(["add-project", "b1", "NAME", "--remote", "https://evil.com/x/r"], cfg)
+    assert "gpuq project add NAME --remote https://evil.com/x/r" in out
+
+
+def test_add_project_runs_box_command_and_notifies(tmp_path):
+    # catches: notifying on a refused add (exit 2); not notifying on exit 4
+    for code, notified in ((0, 1), (4, 1), (2, 0)):
+        cfg, reg = setup(tmp_path / str(code), result=cp(code, "added NAME; checkout /c\n", "e"))
+        calls = []
+        rc, out, err = run_n(["add-project", "b1", "NAME", "--remote", OWN, "--checkout", "/c",
+                              "--venv", "/v", "--commit-artifacts"], cfg,
+                             notifier=lambda n, m: calls.append((n, m)) or True)
+        assert rc == code and len(calls) == notified
+        assert FakeBox.made[0].gpuq_calls == [["project", "add", "NAME", "--remote", OWN,
+                                               "--checkout", "/c", "--venv", "/v",
+                                               "--commit-artifacts"]]
+        if notified:
+            assert calls[0][0] == "gpuq-add-project"
+            assert OWN in calls[0][1] and "b1" in calls[0][1]
+
+
+def test_add_project_notify_failure_is_warning_only(tmp_path):
+    # catches: a failed notification changing the exit code
+    cfg, reg = setup(tmp_path, result=cp(0, "added\n"))
+    rc, out, err = run_n(["add-project", "b1", "N", "--remote", OWN], cfg,
+                         notifier=lambda n, m: False)
+    assert rc == 0 and "notif" in err
+
+
+def test_add_project_ssh_failure_exits_3_without_notify(tmp_path):
+    # catches: notifying or exiting 0 when ssh failed
+    cfg, reg = setup(tmp_path)
+
+    def boom(self, args):
+        raise SshFailed("down")
+    calls = []
+    orig = FakeBox.gpuq
+    FakeBox.gpuq = boom
+    try:
+        rc, out, err = run_n(["add-project", "b1", "N", "--remote", OWN], cfg,
+                             notifier=lambda n, m: calls.append(1) or True)
+    finally:
+        FakeBox.gpuq = orig
+    assert rc == 3 and calls == [] and "down" in err
+
+
+def test_add_project_headless_box_restriction(tmp_path):
+    # catches: the restriction applied only to submit
+    cfg, reg = setup(tmp_path, result=cp(0, "added\n"))
+    _resuming(reg, "a")
+    rc, out, err = run_n(["add-project", "b", "N", "--remote", OWN], cfg, ENV,
+                         notifier=lambda n, m: True)
+    assert rc == 2 and FakeBox.made == [] and "may only use box(es): a" in err
+    rc, _, _ = run_n(["add-project", "a", "N", "--remote", OWN], cfg, ENV,
+                     notifier=lambda n, m: True)
+    assert rc == 0
