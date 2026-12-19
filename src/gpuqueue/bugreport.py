@@ -82,7 +82,9 @@ def signature(exc: BaseException, phase: str) -> str:
 
 
 def _is_gpuqueue_frame(filename: str) -> bool:
-    return Path(filename).parent.name == "gpuqueue"
+    parent = Path(filename).parent
+    return parent.name == "gpuqueue" or (
+        parent.name == "remote" and parent.parent.name == "gpuqueue")
 
 
 _OCCURRENCES = re.compile(r"^occurrences: (\d+)$", re.MULTILINE)
