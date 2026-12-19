@@ -10,8 +10,12 @@ class _StubRunner:
     """`main` only needs something with tick/stop; the Runner itself has
     its own tests and would want a real queue root and a card."""
 
-    def __init__(self, cfg):
+    last = None
+
+    def __init__(self, cfg, config_path=None):
         self.cfg = cfg
+        self.config_path = config_path
+        type(self).last = self
         self.ticks = 0
 
     def tick(self):
@@ -113,3 +117,11 @@ def test_a_bad_config_still_exits_two(tmp_path, monkeypatch):
     p = tmp_path / "bad.toml"
     p.write_text("[queue]\n")          # no root
     assert cli_runner.main(["--config", str(p), "--once"]) == 2
+
+
+def test_main_gives_the_runner_the_config_path_it_loaded(tmp_path, monkeypatch):
+    # catches: Runner built without config_path, so new projects never reload
+    monkeypatch.delenv("GPUQ_CONFIG", raising=False)
+    p = _config(tmp_path, "alt.toml")
+    assert cli_runner.main(["--config", str(p), "--once"]) == 0
+    assert _StubRunner.last.config_path == p

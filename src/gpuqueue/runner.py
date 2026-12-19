@@ -16,6 +16,7 @@ import logging
 import os
 import shutil
 import time
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from . import git_ops
 from . import ledger
 from .bugreport import CallerError, signature
 from .claim import gpu_claim, ClaimBusy
-from .config import RunnerConfig, ProjectConfig
+from .config import RunnerConfig, ProjectConfig, ConfigError, load_config
 from .executor import (start_job, poll_job, kill_job, JobResult, RunningJob,
                        StartFailed)
 from .gpuid import gpu_key, cuda_visible_value, total_vram_mb, GpuIdError
@@ -58,8 +59,13 @@ class Active:
 
 
 class Runner:
-    def __init__(self, cfg: RunnerConfig):
+    def __init__(self, cfg: RunnerConfig, config_path: Path | None = None):
         self.cfg = cfg
+        # Only [project.*] is re-read when this file changes, see
+        # _reload_projects. Restarting the runner would kill running jobs.
+        self._config_path = Path(config_path) if config_path is not None else None
+        self._config_seen = (self._config_stamp()
+                             if self._config_path is not None else None)
         self.queue = QueueRoot(cfg.queue_root)
         self.queue.ensure_dirs()
         self.active: dict[str, Active] = {}
@@ -119,7 +125,38 @@ class Runner:
         """Signal-handler safe: sets a flag, does no work."""
         self._stopping = True
 
+    def _config_stamp(self):
+        """What identifies this version of the config file, or the error
+        text when it cannot be stat'ed (so a persistent error logs once)."""
+        try:
+            st = self._config_path.stat()
+        except OSError as e:
+            return str(e)
+        return (st.st_mtime_ns, st.st_ino, st.st_size)
+
+    def _reload_projects(self) -> None:
+        """Pick up new `[project.*]` blocks without a restart.
+
+        Replaces only `cfg.projects`: the lanes, slots and claim settings
+        were sized at start and running jobs depend on them. A bad file keeps
+        the old projects and is logged once per change of the file.
+        """
+        if self._config_path is None:
+            return
+        stamp = self._config_stamp()
+        if stamp == self._config_seen:
+            return
+        self._config_seen = stamp
+        try:
+            new = load_config(self._config_path)
+        except (ConfigError, OSError, tomllib.TOMLDecodeError) as e:
+            log.error("not reloading projects from %s: %s",
+                      self._config_path, e)
+            return
+        self.cfg.projects = new.projects
+
     def tick(self) -> None:
+        self._phase("reload", self._reload_projects)
         self._phase("reap", self._reap)
         self._phase("collect", self.collect)
         self._phase("admit", self.admit)
