@@ -288,3 +288,157 @@ def test_submit_ssh_failure_says_job_may_be_queued(tmp_path):
     assert rc == 3 and "may have been queued" in err
     assert "gpuq-remote show" in err and "no session will be woken" in err
     assert reg.all() == []
+
+
+# ---- wait ------------------------------------------------------------------
+
+class WaitBox:
+    """list_jobs steps through rounds; an Exception in a round is raised."""
+    rounds = []
+    calls = 0
+
+    def __init__(self, alias, prefix, timeout_s=60):
+        pass
+
+    def list_jobs(self):
+        r = WaitBox.rounds[min(WaitBox.calls, len(WaitBox.rounds) - 1)]
+        WaitBox.calls += 1
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    def show(self, job_id):
+        return {"id": job_id, "stdout_log": "/o", "stderr_log": "/e"}
+
+    def tail(self, path, lines):
+        return cp(0, f"tail of {path}\n")
+
+
+class Clock:
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def row(i, state="running", **kw):
+    return {"id": i, "state": state, "orphaned": False, "exit_code": None, "error": None, **kw}
+
+
+def wait_setup(tmp_path, rounds, ids=("j1",), alive=True):
+    WaitBox.rounds, WaitBox.calls = rounds, 0
+    cfg = WakeConfig(state_dir=tmp_path / "state")
+    reg = Registry(tmp_path / "state")
+    for i in ids:
+        reg.put(Record(job_id=i, box="b1", prefix="/p", session_id=S1, claude_pid=1,
+                       cwd="/", submitted_at=1.0))
+    return cfg, reg, Clock(), [alive]
+
+
+def run_wait(cfg, clock, alive, ids=("j1",), env=ENV, on_sleep=None):
+    out, err = io.StringIO(), io.StringIO()
+
+    def sleep(s):
+        clock.sleep(s)
+        if on_sleep:
+            on_sleep()
+
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = main(["wait", *ids], env=env, cfg=cfg, box_factory=WaitBox, now=clock,
+                  sleep=sleep, session_alive=lambda sid: alive[0])
+    return rc, out.getvalue(), err.getvalue()
+
+
+def test_wait_returns_when_all_final_and_prints_results(tmp_path):
+    # catches: returning after the first job finishes
+    cfg, reg, clock, alive = wait_setup(tmp_path, [
+        [row("j1"), row("j2")],
+        [row("j1", "done", exit_code=0), row("j2", "failed", exit_code=3)],
+    ], ids=("j1", "j2"))
+    rc, out, err = run_wait(cfg, clock, alive, ids=("j1", "j2"))
+    assert rc == 1
+    assert "job j1" in out and "job j2" in out and "exit_code: 3" in out
+    assert "tail of /o" in out and "tail of /e" in out
+    assert [reg.get("b1", i, S1).status for i in ("j1", "j2")] == ["delivered_live"] * 2
+
+
+def test_ssh_drop_is_retried_not_a_result(tmp_path):
+    # catches: exiting on the first SshFailed
+    cfg, reg, clock, alive = wait_setup(tmp_path, [
+        SshFailed("x"), SshFailed("x"), [row("j1", "done", exit_code=0)]])
+    rc, out, err = run_wait(cfg, clock, alive)
+    assert rc == 0 and "job j1" in out and "retrying" in err
+
+
+def test_gives_up_after_box_gone_window(tmp_path):
+    # catches: wait marking box_gone itself (the tick owns that state)
+    cfg, reg, clock, alive = wait_setup(tmp_path, [SshFailed("x")])
+    rc, out, err = run_wait(cfg, clock, alive)
+    assert rc == 3 and clock.t - 1000.0 >= cfg.box_gone_after_s
+    assert reg.get("b1", "j1", S1).status == "waiting"
+
+
+def test_missing_job_gives_up_only_after_two_polls(tmp_path):
+    # catches: a single absence treated as gone
+    cfg, reg, clock, alive = wait_setup(tmp_path, [
+        [], [row("j1")], [], [], [], []])  # t, +30, +60, +90, +120(...)
+    seen = []
+    rc, out, err = run_wait(cfg, clock, alive, on_sleep=lambda: seen.append(clock.t - 1000.0))
+    # polls at 0..180 step 30: missing since 60, gone at 180 (120 s later)
+    assert rc == 3 and WaitBox.calls == 7 and seen[-1] == 180.0
+
+
+def test_marking_keeps_final_written_by_tick(tmp_path):
+    # catches: writing a stale copy instead of re-reading under the lock
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j1", "done", exit_code=0)]])
+    real = alive
+
+    def tick_writes_final(sid):
+        r = reg.get("b1", "j1", S1)
+        r.final = {"state": "done", "from": "tick"}
+        reg.put(r)
+        return True
+
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = main(["wait", "j1"], env=ENV, cfg=cfg, box_factory=WaitBox, now=clock,
+                  sleep=clock.sleep, session_alive=tick_writes_final)
+    r = reg.get("b1", "j1", S1)
+    assert rc == 0 and r.status == "delivered_live" and r.final == {"state": "done", "from": "tick"}
+
+
+def test_orphaned_counts_final_after_window(tmp_path):
+    # catches: waiting forever on an orphan, or counting it final at once
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j1", orphaned=True)]])
+    rc, out, err = run_wait(cfg, clock, alive)
+    assert rc == 1 and "state: orphaned" in out
+    assert clock.t - 1000.0 == cfg.orphan_final_after_s  # 60 polls of 30 s, not fewer
+
+
+def test_session_gone_exits_without_marking(tmp_path):
+    # catches: marking delivered_live without the liveness check
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j1", "done", exit_code=0)]],
+                                        alive=False)
+    rc, out, err = run_wait(cfg, clock, alive)
+    assert rc == 3 and out == ""
+    assert reg.get("b1", "j1", S1).status == "waiting"
+
+
+def test_wait_without_session_prints_and_marks_nothing(tmp_path):
+    # catches: marking, or calling the liveness check, with no session id (R4)
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j1", "done", exit_code=0)]],
+                                        alive=False)
+    rc, out, err = run_wait(cfg, clock, alive, env={})
+    assert rc == 0 and "job j1" in out
+    assert reg.get("b1", "j1", S1).status == "waiting"
+
+
+def test_wait_unknown_id_exits_2(tmp_path):
+    # catches: waiting on an id with no registry record
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[]])
+    rc, out, err = run_wait(cfg, clock, alive, ids=("nope",))
+    assert rc == 2 and WaitBox.calls == 0

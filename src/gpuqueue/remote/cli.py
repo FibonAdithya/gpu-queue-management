@@ -10,7 +10,9 @@ import time
 from ..config import ConfigError
 from ..spec import _SAFE_ID
 from .config import WakeConfig, load_wake_config
+from . import liveness
 from .registry import Record, Registry
+from .result import is_final, result_text
 from .ssh import Box, SshFailed
 
 
@@ -113,6 +115,84 @@ def _lookup(a, cfg, reg, env, box_factory):
     return b, row
 
 
+def _wait(a, cfg, reg, env, box_factory, now, sleep, alive) -> int:
+    session = env.get("CLAUDE_CODE_SESSION_ID")
+    jobs = {}  # (box, job_id) -> prefix
+    for spec in a.jobs:
+        res = _resolve(spec, cfg, reg, env)
+        if isinstance(res, str):
+            _err(res)
+            return 2
+        box, job_id, prefix = res
+        if not any(r.box == box and r.job_id == job_id for r in reg.all()):
+            _err(f"no such job: {spec}")
+            return 2
+        jobs[(box, job_id)] = prefix
+    boxes = {}
+    for (box, _), prefix in jobs.items():
+        boxes.setdefault(box, box_factory(box, prefix, timeout_s=cfg.ssh_timeout_s))
+    finals: dict[tuple, dict] = {}
+    gone: set[tuple] = set()
+    missing: dict[tuple, float] = {}
+    orphaned: dict[tuple, float] = {}
+    unreachable: dict[str, float] = {}
+    while True:
+        for box, b in boxes.items():
+            pending = [j for (bx, j) in jobs if bx == box
+                       and (bx, j) not in finals and (bx, j) not in gone]
+            if not pending:
+                continue
+            t = now()
+            try:
+                rows = {r.get("id"): r for r in b.list_jobs()}
+            except (SshFailed, ValueError) as e:
+                _err(f"{e}; retrying")
+                since = unreachable.setdefault(box, t)
+                if t - since >= cfg.box_gone_after_s:
+                    _err(f"{box} has been unreachable for {t - since:.0f}s; giving up on it")
+                    gone.update((box, j) for j in pending)
+                continue
+            unreachable.pop(box, None)
+            for j in pending:
+                k, row = (box, j), rows.get(j)
+                if row is None:
+                    since = missing.setdefault(k, t)
+                    if t - since >= 120:
+                        _err(f"job {j} is not on {box}")
+                        gone.add(k)
+                    continue
+                missing.pop(k, None)
+                if is_final(row):
+                    finals[k] = row
+                elif row.get("orphaned"):
+                    since = orphaned.setdefault(k, t)
+                    if t - since >= cfg.orphan_final_after_s:
+                        finals[k] = {**row, "state": "orphaned"}
+                else:
+                    orphaned.pop(k, None)
+        if len(finals) + len(gone) == len(jobs):
+            break
+        sleep(cfg.wait_poll_s)
+    if session and finals and not alive(session):
+        _err("the session that submitted these jobs has ended; nothing was marked "
+             "delivered, so it will be resumed instead")
+        return 3
+    for k in jobs:
+        if k in finals:
+            print(result_text(boxes[k[0]], k[1], finals[k], cfg.log_tail_lines,
+                              cfg.log_tail_bytes))
+    if session and finals:
+        with reg.lock():
+            for (box, j) in finals:
+                rec = reg.get(box, j, session)
+                if rec is not None:
+                    rec.status = "delivered_live"
+                    reg.put(rec)
+    if gone:
+        return 3
+    return 1 if any(f.get("state") != "done" for f in finals.values()) else 0
+
+
 _USAGE = "usage: gpuq-remote submit BOX [--prefix PREFIX] -- <arguments for gpuq submit>"
 
 
@@ -143,7 +223,8 @@ class UsageError(Exception):
 
 
 def main(argv=None, *, env=os.environ, cfg: WakeConfig | None = None, box_factory=Box,
-         notifier=None, now=time.time, cwd=None) -> int:
+         notifier=None, now=time.time, cwd=None, sleep=time.sleep,
+         session_alive=None) -> int:
     p = argparse.ArgumentParser(prog="gpuq-remote")
     sub = p.add_subparsers(dest="cmd", required=True)
     # submit's arguments are forwarded verbatim, including a literal `--`, which
@@ -155,6 +236,8 @@ def main(argv=None, *, env=os.environ, cfg: WakeConfig | None = None, box_factor
     lg.add_argument("job", help="ID or BOX:ID")
     lg.add_argument("--stderr", action="store_true")
     lg.add_argument("--lines", type=int, default=None)
+    wt = sub.add_parser("wait", help="wait for jobs to finish and print their results")
+    wt.add_argument("jobs", nargs="+", metavar="ID", help="ID or BOX:ID")
     try:
         argv = list(sys.argv[1:] if argv is None else argv)
         if argv[:1] == ["submit"]:
@@ -172,6 +255,10 @@ def main(argv=None, *, env=os.environ, cfg: WakeConfig | None = None, box_factor
         if a.cmd == "submit":
             return _submit(a, cfg, reg, env, box_factory, now,
                            cwd if cwd is not None else os.getcwd())
+        if a.cmd == "wait":
+            alive = session_alive or (lambda sid: liveness.session_alive(
+                sid, cfg.sessions_dir, cfg.proc_root))
+            return _wait(a, cfg, reg, env, box_factory, now, sleep, alive)
         found = _lookup(a, cfg, reg, env, box_factory)
         if found is None:
             return 2
