@@ -79,7 +79,7 @@ def test_submit_unparseable_id_not_recorded(tmp_path):
     cfg, reg = setup(tmp_path, cp(0, "oops: x y\n"))
     rc, out, err = run(["submit", "b1"], cfg, ENV)
     assert rc == 0 and out == "oops: x y\n"
-    assert "woken" in err
+    assert "could not read a job id" in err and "woken" in err
     assert reg.all() == []
 
 
