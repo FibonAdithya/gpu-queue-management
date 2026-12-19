@@ -84,3 +84,16 @@ def test_tail_quotes_path_and_bypasses_gpuq():
     Box("h", "/w", run=run).tail("/q/a b; rm", 5)
     remote = run.calls[0][0][7]
     assert remote == "tail -n 5 -- '/q/a b; rm'"
+
+
+def test_tail_with_invalid_utf8_is_decoded_leniently():
+    # catches: strict decoding, which raises UnicodeDecodeError and loses the whole tail
+    import sys
+
+    def run(argv, **kw):
+        return subprocess.run(
+            [sys.executable, "-c",
+             "import sys; sys.stdout.buffer.write(b'ok\\xff\\xfe end\\n')"], **kw)
+
+    r = Box("b", "/p", run=run).tail("/log", 5)
+    assert "ok" in r.stdout and "end" in r.stdout and "\ufffd" in r.stdout

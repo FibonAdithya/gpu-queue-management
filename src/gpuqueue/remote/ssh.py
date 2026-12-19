@@ -21,7 +21,8 @@ class Box:
         argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
                 self.alias, "--", remote]
         try:
-            r = self._run(argv, capture_output=True, text=True, timeout=self.timeout_s)
+            r = self._run(argv, capture_output=True, text=True, errors="replace",
+                         timeout=self.timeout_s)
         except subprocess.TimeoutExpired as e:
             raise SshFailed(f"ssh to {self.alias} timed out after {self.timeout_s}s") from e
         if r.returncode == 255:
