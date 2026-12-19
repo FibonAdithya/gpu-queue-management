@@ -1697,16 +1697,37 @@ def test_reload_bad_file_keeps_projects_and_logs_once(tmp_path, caplog):
     errs = [x for x in caplog.records if x.levelno == logging.ERROR]
     assert len(errs) == 2
 
-def test_reload_unchanged_mtime_does_not_read(tmp_path, caplog):
-    # catches: re-reading the file every tick
+def test_reload_unchanged_mtime_does_not_read(tmp_path, caplog, monkeypatch):
+    # catches: re-reading the file every tick (chmod does nothing as root,
+    # so also count load_config calls)
     r, path = _reload_runner(tmp_path)
+    calls = []
+    real = rn.load_config
+    monkeypatch.setattr(rn, "load_config",
+                        lambda p: calls.append(p) or real(p))
     path.chmod(0o000)
     try:
         with caplog.at_level(logging.DEBUG, logger="gpuqueue.runner"):
             r._reload_projects()
+            r._reload_projects()
     finally:
         path.chmod(0o644)
+    assert calls == []
     assert caplog.records == []
+
+def test_reload_valid_toml_failing_in_load_config_does_not_raise(tmp_path, caplog):
+    # catches: narrowing the except back to ConfigError/OSError/TOMLDecodeError
+    r, path = _reload_runner(tmp_path)
+    before = dict(r.cfg.projects)
+    path.write_text(_toml(tmp_path, ("a",)).replace("cpu_slots = 4", 'cpu_slots = "abc"'))
+    _bump(path)
+    with caplog.at_level(logging.ERROR, logger="gpuqueue.runner"):
+        r.tick()
+        r.tick()
+    errs = [x for x in caplog.records if x.levelno == logging.ERROR
+            and "not reloading" in x.getMessage()]
+    assert len(errs) == 1
+    assert r.cfg.projects == before
 
 def test_no_config_path_means_no_reload(tmp_path):
     # catches: a None path being dereferenced

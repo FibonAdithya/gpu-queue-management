@@ -16,7 +16,6 @@ import logging
 import os
 import shutil
 import time
-import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,7 +24,7 @@ from . import git_ops
 from . import ledger
 from .bugreport import CallerError, signature
 from .claim import gpu_claim, ClaimBusy
-from .config import RunnerConfig, ProjectConfig, ConfigError, load_config
+from .config import RunnerConfig, ProjectConfig, load_config
 from .executor import (start_job, poll_job, kill_job, JobResult, RunningJob,
                        StartFailed)
 from .gpuid import gpu_key, cuda_visible_value, total_vram_mb, GpuIdError
@@ -149,7 +148,7 @@ class Runner:
         self._config_seen = stamp
         try:
             new = load_config(self._config_path)
-        except (ConfigError, OSError, tomllib.TOMLDecodeError) as e:
+        except Exception as e:  # load_config raises ValueError etc. too
             log.error("not reloading projects from %s: %s",
                       self._config_path, e)
             return
