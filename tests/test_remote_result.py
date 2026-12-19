@@ -63,10 +63,20 @@ def test_result_text_caps_and_fences_hostile_log():
 def test_result_text_cuts_on_character_boundary():
     # catches: cutting mid-character, or keeping the start instead of the end
     b = Box(SHOWN, {"/o": cp(0, "é" * 100 + "END"), "/e": cp(0, "")})
-    text = result_text(b, "j", {"state": "done"}, 50, 11)
-    assert "END" in text and "\ufffd" not in text
-    block = text.split("```\n")[1]
-    assert len(block.rstrip("\n").encode()) <= 11
+    # the last 10 bytes start with the second byte of an "é"
+    text = result_text(b, "j", {"state": "done"}, 50, 10)
+    lines = text.split("\n")
+    i = lines.index("```")
+    block = lines[i + 1]
+    assert block == "éééEND" and len(block.encode()) <= 10
+    assert "\ufffd" not in text
+
+
+def test_result_text_prints_log_paths():
+    # catches: dropping stdout_log/stderr_log from the printed fields
+    b = Box(SHOWN, {"/o": cp(0, "a"), "/e": cp(0, "b")})
+    text = result_text(b, "j", {"state": "done"}, 50, 100)
+    assert "stdout_log: /o" in text and "stderr_log: /e" in text
 
 
 def test_result_text_survives_unreadable_logs():

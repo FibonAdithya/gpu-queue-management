@@ -363,6 +363,7 @@ def test_wait_returns_when_all_final_and_prints_results(tmp_path):
     assert rc == 1
     assert "job j1" in out and "job j2" in out and "exit_code: 3" in out
     assert "tail of /o" in out and "tail of /e" in out
+    assert "stdout_log: /o" in out and "stderr_log: /e" in out
     assert [reg.get("b1", i, S1).status for i in ("j1", "j2")] == ["delivered_live"] * 2
 
 
@@ -378,7 +379,7 @@ def test_gives_up_after_box_gone_window(tmp_path):
     # catches: wait marking box_gone itself (the tick owns that state)
     cfg, reg, clock, alive = wait_setup(tmp_path, [SshFailed("x")])
     rc, out, err = run_wait(cfg, clock, alive)
-    assert rc == 3 and clock.t - 1000.0 >= cfg.box_gone_after_s
+    assert rc == 3 and clock.t - 1000.0 == cfg.box_gone_after_s  # first poll at or after
     assert reg.get("b1", "j1", S1).status == "waiting"
 
 
@@ -442,3 +443,40 @@ def test_wait_unknown_id_exits_2(tmp_path):
     cfg, reg, clock, alive = wait_setup(tmp_path, [[]])
     rc, out, err = run_wait(cfg, clock, alive, ids=("nope",))
     assert rc == 2 and WaitBox.calls == 0
+
+
+def test_unreachable_streak_resets_on_success(tmp_path):
+    # catches: not resetting the streak (deleting unreachable.pop), or measuring from the
+    # first-ever failure
+    cfg, reg, clock, alive = wait_setup(tmp_path, [
+        SshFailed("x"), SshFailed("x"), SshFailed("x"), SshFailed("x"),  # t=0..90
+        [row("j1")],                                                      # t=120 succeeds
+        SshFailed("x")])                                                  # from t=150 on
+    rc, out, err = run_wait(cfg, clock, alive)
+    assert rc == 3 and clock.t - 1000.0 == 150 + cfg.box_gone_after_s
+
+
+def test_orphan_window_resets_when_job_stops_being_orphaned(tmp_path):
+    # catches: not resetting the orphan window (deleting orphaned.pop)
+    cfg, reg, clock, alive = wait_setup(tmp_path, [
+        *[[row("j1", orphaned=True)]] * 40,  # t=0..1170
+        [row("j1")],                         # t=1200 healthy again
+        [row("j1", orphaned=True)]])         # from t=1230 on
+    rc, out, err = run_wait(cfg, clock, alive)
+    assert rc == 1 and clock.t - 1000.0 == 1230 + cfg.orphan_final_after_s
+
+
+def test_marking_leaves_status_the_tick_set(tmp_path):
+    # catches: overwriting any status with delivered_live instead of only `waiting`
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j1", "done", exit_code=0)]])
+
+    def tick_marks_box_gone(sid):
+        r = reg.get("b1", "j1", S1)
+        r.status = "box_gone"
+        reg.put(r)
+        return True
+
+    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        main(["wait", "j1"], env=ENV, cfg=cfg, box_factory=WaitBox, now=clock,
+             sleep=clock.sleep, session_alive=tick_marks_box_gone)
+    assert reg.get("b1", "j1", S1).status == "box_gone"

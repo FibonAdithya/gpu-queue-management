@@ -49,8 +49,6 @@ def result_text(box: Box, job_id: str, final: dict, lines: int, max_bytes: int) 
         notes.append(f"could not read the job's details from the box: {e}")
     out = [f"job {job_id}"]
     for k, v in info.items():
-        if k in ("stdout_log", "stderr_log"):
-            continue
         out.append(f"{k}: {v}")
     out.extend(notes)
     for label, key in (("stdout", "stdout_log"), ("stderr", "stderr_log")):

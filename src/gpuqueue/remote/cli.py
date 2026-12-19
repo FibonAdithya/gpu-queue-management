@@ -185,7 +185,7 @@ def _wait(a, cfg, reg, env, box_factory, now, sleep, alive) -> int:
         with reg.lock():
             for (box, j) in finals:
                 rec = reg.get(box, j, session)
-                if rec is not None:
+                if rec is not None and rec.status == "waiting":
                     rec.status = "delivered_live"
                     reg.put(rec)
     if gone:
