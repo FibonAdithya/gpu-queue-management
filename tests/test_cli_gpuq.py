@@ -429,3 +429,24 @@ def test_kills_limit_zero_prints_no_entries(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "2791919" not in out
     assert "docker-abc.scope" not in out
+
+
+def test_project_add_exit_codes(tmp_path, monkeypatch, capsys):
+    # catches: returning 0 when the clone failed
+    from gpuqueue import projects
+    from gpuqueue.git_ops import GitError
+    cfg = tmp_path / "gpuq.toml"
+    cfg.write_text('[queue]\nroot = "/q"\n[project.a]\nremote = "r"\n'
+                   'checkout = "/c"\nvenv = "/v"\n')
+    monkeypatch.setattr(projects, "ensure_checkout", lambda p: None)
+    base = ["project", "add", "--config", str(cfg)]
+    assert main(base[:2] + ["b", "--remote", "u"] + base[2:]) == 0
+
+    def boom(p):
+        raise GitError("denied")
+    monkeypatch.setattr(projects, "ensure_checkout", boom)
+    capsys.readouterr()
+    assert main(base[:2] + ["c", "--remote", "u"] + base[2:]) == 4
+    assert "denied" in capsys.readouterr().err
+    assert main(base[:2] + ["b", "--remote", "u"] + base[2:]) == 2
+    assert main(base[:2] + ["a b", "--remote", "u"] + base[2:]) == 2

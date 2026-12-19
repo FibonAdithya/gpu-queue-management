@@ -12,6 +12,7 @@ from pathlib import Path
 
 from . import bugfiler
 from . import killlog
+from . import projects
 from .claim import job_orphaned
 from .config import ConfigError, default_config_path, load_config
 from .queue import QueueRoot, STATES
@@ -289,7 +290,37 @@ def build_parser() -> argparse.ArgumentParser:
                        help="what the orphan sweep killed and why")
     k.add_argument("--limit", type=int, default=20)
     k.set_defaults(func=_cmd_kills)
+
+    pr = sub.add_parser("project", help="manage [project.*] in gpuq.toml")
+    prsub = pr.add_subparsers(dest="project_command", required=True)
+    pa = prsub.add_parser("add", help="add a project and clone it")
+    pa.add_argument("name")
+    pa.add_argument("--remote", required=True)
+    pa.add_argument("--checkout", default=None)
+    pa.add_argument("--venv", default=None)
+    pa.add_argument("--commit-artifacts", action="store_true")
+    pa.add_argument("--config", default=None)
+    pa.set_defaults(func=_cmd_project_add)
     return p
+
+
+def _cmd_project_add(args) -> int:
+    path = Path(args.config) if args.config else default_config_path()
+    try:
+        res = projects.add_project(
+            path, args.name, args.remote,
+            checkout=Path(args.checkout) if args.checkout else None,
+            venv=Path(args.venv) if args.venv else None,
+            commit_artifacts=args.commit_artifacts)
+    except (ValueError, ConfigError) as e:  # ProjectExists is a ValueError
+        print(f"gpuq: {e}", file=sys.stderr)
+        return 2
+    if res.clone_error is not None:
+        print(f"gpuq: added {args.name} but the clone failed: {res.clone_error}",
+              file=sys.stderr)
+        return 4
+    print(f"added {args.name}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
