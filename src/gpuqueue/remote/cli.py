@@ -35,7 +35,10 @@ def _claude_pid(env) -> int | None:
 
 
 def _submit(a, cfg, reg, env, box_factory, now, cwd) -> int:
-    if any(x == "--wait" or x.startswith("--wait=") for x in a.args):
+    # only gpuq submit's own flags, before its first `--`; the job's command after it is
+    # never inspected
+    own = a.args[:a.args.index("--")] if "--" in a.args else a.args
+    if any(x == "--wait" or x.startswith("--wait=") for x in own):
         _err("--wait is not supported here, because gpuq prints more after the id; "
              "submit, then use `gpuq-remote wait`")
         return 2
@@ -47,7 +50,13 @@ def _submit(a, cfg, reg, env, box_factory, now, cwd) -> int:
                  f"{', '.join(sorted(allowed))}")
             return 2
     prefix = a.prefix if a.prefix is not None else cfg.default_prefix
-    r = box_factory(a.box, prefix, timeout_s=cfg.ssh_timeout_s).gpuq(["submit", *a.args])
+    try:
+        r = box_factory(a.box, prefix, timeout_s=cfg.ssh_timeout_s).gpuq(["submit", *a.args])
+    except SshFailed as e:
+        _err(f"{e}. The job may have been queued on {a.box} anyway; check with "
+             "`gpuq-remote show` or `gpuq list` on the box. Nothing was recorded, so no "
+             "session will be woken for it.")
+        return 3
     sys.stdout.write(r.stdout or "")
     sys.stderr.write(r.stderr or "")
     if r.returncode != 0:
@@ -64,8 +73,8 @@ def _submit(a, cfg, reg, env, box_factory, now, cwd) -> int:
     try:
         reg.put(Record(job_id=job_id, box=a.box, prefix=prefix, session_id=session,
                        claude_pid=_claude_pid(env), cwd=cwd, submitted_at=now()))
-    except ValueError as e:
-        _err(f"job {job_id} was queued but not recorded, so nothing will be woken: {e}")
+    except (ValueError, OSError) as e:
+        _err(f"job {job_id} was queued but not recorded, so no session will be woken: {e}")
     return 0
 
 

@@ -7,6 +7,7 @@ from pathlib import Path
 from gpuqueue.remote.cli import main
 from gpuqueue.remote.config import WakeConfig
 from gpuqueue.remote.registry import Record, Registry
+from gpuqueue.remote.ssh import SshFailed
 
 S1 = "11111111-1111-4111-8111-111111111111"
 S2 = "22222222-2222-4222-8222-222222222222"
@@ -34,6 +35,9 @@ class FakeBox:
     def tail(self, path, lines):
         self.tail_calls.append((path, lines))
         return cp(0, f"tail of {path}\n")
+
+
+_orig_gpuq = FakeBox.gpuq
 
 
 def setup(tmp_path, result=None, shown=None):
@@ -134,7 +138,7 @@ def test_headless_resume_refused_other_box(tmp_path):
     cfg, reg = setup(tmp_path)
     _resuming(reg, "a")
     rc, out, err = run(["submit", "b", "--"], cfg, ENV)
-    assert rc == 2 and "a" in err and FakeBox.made == []
+    assert rc == 2 and err.strip().endswith("may only use box(es): a") and FakeBox.made == []
     rc, out, err = run(["submit", "a", "--"], cfg, ENV)
     assert rc == 0 and reg.get("a", "j1", S1) is not None
 
@@ -237,3 +241,50 @@ def test_submit_missing_separator_exits_2_and_runs_nothing(tmp_path):
     rc, out, err = run(["submit", "boxA", "--prefix", "/p"], cfg, ENV)
     assert rc == 2 and "usage: gpuq-remote submit" in err
     assert FakeBox.made == [] and reg.all() == []
+
+
+def test_submit_wait_after_inner_separator_is_forwarded(tmp_path):
+    # catches: scanning the job's own command for --wait
+    cfg, _ = setup(tmp_path)
+    rc, _, _ = run(["submit", "b1", "--", "--project", "x", "--", "python", "t.py", "--wait"],
+                   cfg, ENV)
+    assert rc == 0
+    assert FakeBox.made[0].gpuq_calls == [
+        ["submit", "--project", "x", "--", "python", "t.py", "--wait"]]
+    rc, _, err = run(["submit", "b1", "--", "--wait", "--", "python", "t.py"], cfg, ENV)
+    assert rc == 2 and "gpuq-remote wait" in err
+
+
+def test_submit_registry_oserror_warns_and_returns_0(tmp_path):
+    # catches: a traceback and exit 1 for a job that is already queued
+    (tmp_path / "f").write_text("")
+    cfg = WakeConfig(state_dir=tmp_path / "f" / "state")
+    FakeBox.made = []
+    FakeBox.result, FakeBox.shown = cp(0, "j1\n"), None
+    rc, out, err = run(["submit", "b1", "--"], cfg, ENV)
+    assert rc == 0 and out == "j1\n"
+    assert "queued but not recorded" in err and "no session will be woken" in err
+
+
+def test_submit_registry_valueerror_warns_and_returns_0(tmp_path):
+    # catches: a traceback for an unrecordable session id
+    cfg, reg = setup(tmp_path)
+    rc, out, err = run(["submit", "b1", "--"], cfg, {"CLAUDE_CODE_SESSION_ID": "nope"})
+    assert rc == 0 and out == "j1\n"
+    assert "queued but not recorded" in err and reg.all() == []
+
+
+def test_submit_ssh_failure_says_job_may_be_queued(tmp_path):
+    # catches: a generic ssh error that hides that the job may exist
+    cfg, reg = setup(tmp_path)
+
+    def boom(self, args):
+        raise SshFailed("ssh to b1 timed out after 60s")
+    FakeBox.gpuq = boom
+    try:
+        rc, out, err = run(["submit", "b1", "--"], cfg, ENV)
+    finally:
+        FakeBox.gpuq = _orig_gpuq
+    assert rc == 3 and "may have been queued" in err
+    assert "gpuq-remote show" in err and "no session will be woken" in err
+    assert reg.all() == []
