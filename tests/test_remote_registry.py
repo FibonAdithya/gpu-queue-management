@@ -120,14 +120,39 @@ def test_lock_blocking_waits(tmp_path):
         p.join(10)
 
 
-def test_corrupt_record_skipped_not_fatal(tmp_path, caplog):
-    # catches: one bad file stopping every wake
+@pytest.mark.parametrize("content", ["{", "[]", "null", "3"])
+def test_corrupt_record_skipped_not_fatal(tmp_path, caplog, content):
+    # catches: one bad file stopping every wake (incl. valid JSON that is not an object)
     reg = Registry(tmp_path)
     reg.put(rec())
     bad = tmp_path / "jobs/b1/j2"
     bad.mkdir(parents=True)
-    (bad / f"{S1}.json").write_text("{")
+    (bad / f"{S1}.json").write_text(content)
     with caplog.at_level("WARNING"):
         got = reg.all()
     assert [r.job_id for r in got] == ["j1"]
     assert any("j2" in m for m in caplog.messages)
+
+
+def test_default_optionals_roundtrip(tmp_path):
+    # catches: None converted to 0/False/"" in (de)serialisation
+    reg = Registry(tmp_path)
+    r = Record(job_id="j1", box="b1", prefix="/p", session_id=S1, claude_pid=None,
+               cwd="/w", submitted_at=0.0)
+    reg.put(r)
+    got = reg.get("b1", "j1", S1)
+    assert got == r
+    assert got.final is None and got.resume is None and got.resume_exit is None
+    assert got.unreachable_since is None and got.notified is False
+
+
+def test_uppercase_session_is_same_record(tmp_path):
+    # catches: case-sensitive session id giving two records for one session
+    reg = Registry(tmp_path)
+    sess = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+    reg.put(rec(sess))
+    reg.put(rec(sess.lower(), status="resumed"))
+    assert len(reg.all()) == 1
+    assert reg.get("b1", "j1", sess).status == "resumed"
+    assert reg.all()[0].session_id == sess.lower()
+    assert len(reg.by_session(sess)) == 1

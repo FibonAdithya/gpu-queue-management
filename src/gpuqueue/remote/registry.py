@@ -61,6 +61,7 @@ class Registry:
         return self.state_dir / "jobs" / box / job_id / f"{session_id}.json"
 
     def put(self, rec: Record) -> None:
+        rec.session_id = str(rec.session_id).lower() if isinstance(rec.session_id, str) else rec.session_id
         path = self._path(rec.box, rec.job_id, rec.session_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".rec-", suffix=".tmp")
@@ -78,11 +79,13 @@ class Registry:
     @staticmethod
     def _load(path: Path) -> Record:
         data = json.loads(path.read_text())
+        if not isinstance(data, dict):
+            raise ValueError(f"record is not a JSON object: {path}")
         names = {f.name for f in fields(Record)}
         return Record(**{k: v for k, v in data.items() if k in names})
 
     def get(self, box: str, job_id: str, session_id: str) -> Record | None:
-        path = self._path(box, job_id, session_id)
+        path = self._path(box, job_id, str(session_id).lower())
         try:
             return self._load(path)
         except FileNotFoundError:
@@ -98,7 +101,8 @@ class Registry:
         return out
 
     def by_session(self, session_id: str) -> list[Record]:
-        return [r for r in self.all() if r.session_id == session_id]
+        sid = str(session_id).lower()
+        return [r for r in self.all() if r.session_id.lower() == sid]
 
     @contextlib.contextmanager
     def lock(self, blocking: bool = True) -> Iterator[bool]:
