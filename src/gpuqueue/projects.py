@@ -39,11 +39,14 @@ def _quote(label: str, value: str) -> str:
 def add_project(config_path: Path, name: str, remote: str,
                 checkout: Path | None = None, venv: Path | None = None,
                 commit_artifacts: bool = False, clone=None) -> AddResult:
-    config_path = Path(config_path)
+    config_path = Path(os.path.abspath(config_path))
     if not _NAME.fullmatch(name):
         raise ValueError(f"project name must match [A-Za-z0-9_-]{{1,64}}: {name!r}")
     if checkout is None:
         checkout = config_path.parent / "checkouts" / name
+    checkout = Path(os.path.abspath(checkout))
+    if venv is not None:
+        venv = Path(os.path.abspath(venv))
     q_remote = _quote("remote", remote)
     q_checkout = _quote("checkout", str(checkout))
     q_venv = _quote("venv", str(venv)) if venv is not None else None
@@ -91,6 +94,6 @@ def add_project(config_path: Path, name: str, remote: str,
     do_clone = clone if clone is not None else ensure_checkout
     try:
         do_clone(project)
-    except GitError as e:
+    except (GitError, OSError) as e:
         return AddResult(project, str(e))
     return AddResult(project, None)

@@ -305,12 +305,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_project_add(args) -> int:
-    path = Path(args.config) if args.config else default_config_path()
+    for flag in ("config", "checkout", "venv", "remote"):
+        if getattr(args, flag) == "":
+            print(f"gpuq: --{flag} must not be empty", file=sys.stderr)
+            return 2
+    path = Path(args.config) if args.config is not None else default_config_path()
     try:
         res = projects.add_project(
             path, args.name, args.remote,
-            checkout=Path(args.checkout) if args.checkout else None,
-            venv=Path(args.venv) if args.venv else None,
+            checkout=Path(args.checkout) if args.checkout is not None else None,
+            venv=Path(args.venv) if args.venv is not None else None,
             commit_artifacts=args.commit_artifacts)
     except (ValueError, ConfigError) as e:  # ProjectExists is a ValueError
         print(f"gpuq: {e}", file=sys.stderr)
@@ -319,7 +323,7 @@ def _cmd_project_add(args) -> int:
         print(f"gpuq: added {args.name} but the clone failed: {res.clone_error}",
               file=sys.stderr)
         return 4
-    print(f"added {args.name}")
+    print(f"added {args.name}; checkout {res.project.checkout}")
     return 0
 
 

@@ -1,4 +1,5 @@
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -169,3 +170,28 @@ def test_concurrent_adds_both_land(tmp_path):
     [t.join() for t in ts]
     assert errors == []
     assert {"a", "b", "c"} <= set(load_config(p).projects)
+
+
+def test_relative_paths_are_written_absolute(tmp_path, monkeypatch):
+    # catches: writing relative checkout/venv, which the runner resolves against its own cwd
+    p = write_cfg(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    res = add_project(Path("gpuq.toml"), "b", URL,
+                      checkout=Path("rel/co"),
+                      venv=Path("rel/v"), clone=fake_clone([]))
+    got = load_config(p).projects["b"]
+    assert got.checkout == tmp_path / "rel" / "co" and got.checkout.is_absolute()
+    assert got.venv == tmp_path / "rel" / "v"
+    assert res.project.checkout == got.checkout
+
+
+def test_clone_oserror_is_clone_error(tmp_path):
+    # catches: catching only GitError around the clone
+    p = write_cfg(tmp_path)
+
+    def nogit(project):
+        raise FileNotFoundError("git not found")
+
+    res = add_project(p, "b", URL, clone=nogit)
+    assert "git not found" in res.clone_error
+    assert "b" in load_config(p).projects
