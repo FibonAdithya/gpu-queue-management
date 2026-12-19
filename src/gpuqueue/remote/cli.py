@@ -104,6 +104,35 @@ def _lookup(a, cfg, reg, env, box_factory):
     return b, row
 
 
+_USAGE = "usage: gpuq-remote submit BOX [--prefix PREFIX] -- <arguments for gpuq submit>"
+
+
+def _parse_submit(rest: list[str]):
+    """BOX and --prefix come before the first `--`; everything after it is forwarded
+    verbatim to `gpuq submit`. The first `--` itself is not forwarded."""
+    if "--" not in rest:
+        raise UsageError("missing `--` before the gpuq submit arguments")
+    i = rest.index("--")
+    own, fwd = rest[:i], rest[i + 1:]
+    prefix, pos, k = None, [], 0
+    while k < len(own):
+        x = own[k]
+        if x == "--prefix" and k + 1 < len(own):
+            prefix, k = own[k + 1], k + 2
+        elif x.startswith("--prefix="):
+            prefix, k = x[len("--prefix="):], k + 1
+        else:
+            pos.append(x)
+            k += 1
+    if len(pos) != 1 or pos[0].startswith("-"):
+        raise UsageError("expected exactly one BOX before `--`")
+    return argparse.Namespace(cmd="submit", prefix=prefix, box=pos[0], args=fwd)
+
+
+class UsageError(Exception):
+    pass
+
+
 def main(argv=None, *, env=os.environ, cfg: WakeConfig | None = None, box_factory=Box,
          notifier=None, now=time.time, cwd=None) -> int:
     p = argparse.ArgumentParser(prog="gpuq-remote")
@@ -120,18 +149,14 @@ def main(argv=None, *, env=os.environ, cfg: WakeConfig | None = None, box_factor
     try:
         argv = list(sys.argv[1:] if argv is None else argv)
         if argv[:1] == ["submit"]:
-            rest = argv[1:]
-            prefix = None
-            if rest[:1] == ["--prefix"] and len(rest) >= 2:
-                prefix, rest = rest[1], rest[2:]
-            if not rest:
-                p.error("submit needs a BOX")
-            a = argparse.Namespace(cmd="submit", prefix=prefix, box=rest[0], args=rest[1:])
+            a = _parse_submit(argv[1:])
         else:
             a = p.parse_args(argv)
         cfg = cfg if cfg is not None else load_wake_config()
-    except ConfigError as e:
+    except (ConfigError, UsageError) as e:
         _err(str(e))
+        if isinstance(e, UsageError):
+            print(_USAGE, file=sys.stderr)
         return 2
     reg = Registry(cfg.state_dir)
     try:
