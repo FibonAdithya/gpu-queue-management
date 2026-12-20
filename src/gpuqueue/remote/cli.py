@@ -7,6 +7,7 @@ import os
 import shlex
 import sys
 import time
+from pathlib import Path
 
 from ..config import ConfigError
 from ..spec import _SAFE_ID
@@ -37,6 +38,26 @@ def _claude_pid(env) -> int | None:
         return int(env.get("CLAUDE_PID", ""))
     except (TypeError, ValueError):
         return None
+
+
+def _session_cwd(cfg, env, session: str, cwd: str) -> str:
+    """The directory the session started in, from its session file, else `cwd`.
+    The shell may have cd'd into a subdirectory, and `claude --resume` finds a transcript
+    by the session's project directory."""
+    pid = _claude_pid(env)
+    if pid is None:
+        return cwd
+    try:
+        data = json.loads((Path(cfg.sessions_dir) / f"{pid}.json").read_text())
+    except (OSError, ValueError):
+        return cwd
+    if not isinstance(data, dict):
+        return cwd
+    sid, start = data.get("sessionId"), data.get("cwd")
+    if isinstance(sid, str) and sid.lower() == session.lower() and isinstance(start, str) \
+            and start:
+        return start
+    return cwd
 
 
 def _submit(a, cfg, reg, env, box_factory, now, cwd) -> int:
@@ -77,7 +98,8 @@ def _submit(a, cfg, reg, env, box_factory, now, cwd) -> int:
         return 0
     try:
         reg.put(Record(job_id=job_id, box=a.box, prefix=prefix, session_id=session,
-                       claude_pid=_claude_pid(env), cwd=cwd, submitted_at=now()))
+                       claude_pid=_claude_pid(env), cwd=_session_cwd(cfg, env, session, cwd),
+                       submitted_at=now()))
     except (ValueError, OSError) as e:
         _err(f"job {job_id} was queued but not recorded, so no session will be woken: {e}")
     return 0

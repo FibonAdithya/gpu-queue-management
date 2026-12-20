@@ -44,7 +44,8 @@ def setup(tmp_path, result=None, shown=None):
     FakeBox.made = []
     FakeBox.result = result if result is not None else cp(0, "j1\n")
     FakeBox.shown = shown
-    return WakeConfig(state_dir=tmp_path / "state"), Registry(tmp_path / "state")
+    cfg = WakeConfig(state_dir=tmp_path / "state", sessions_dir=tmp_path / "sessions")
+    return cfg, Registry(tmp_path / "state")
 
 
 def run(argv, cfg, env=None):
@@ -66,6 +67,41 @@ def test_submit_records_session(tmp_path):
     assert FakeBox.made[0].timeout_s == cfg.ssh_timeout_s
     r = reg.get("b1", "j1", S1)
     assert (r.status, r.claude_pid, r.prefix, r.box) == ("waiting", 4242, "/p", "b1")
+
+
+def test_submit_records_session_start_cwd_from_session_file(tmp_path):
+    # catches: recording the shell's cwd (maybe a subdirectory the session cd'd into) when the
+    # session file names the directory the session started in
+    cfg, reg = setup(tmp_path)
+    sd = tmp_path / "sessions"
+    sd.mkdir()
+    (sd / "4242.json").write_text(json.dumps(
+        {"sessionId": S1.upper(), "pid": 4242, "cwd": "/home/o/repo"}))
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        main(["submit", "b1", "--"], env=ENV, cfg=cfg, box_factory=FakeBox,
+             cwd="/home/o/repo/sub")
+    assert reg.get("b1", "j1", S1).cwd == "/home/o/repo"
+
+
+def test_submit_falls_back_to_cwd_without_matching_session_file(tmp_path):
+    # catches: trusting a session file of another session, or crashing on a bad file
+    sd = tmp_path / "sessions"
+    for i, content in enumerate([
+            None,                                                  # no file
+            json.dumps({"sessionId": S2, "pid": 4242, "cwd": "/other"}),  # another session
+            json.dumps({"sessionId": S1, "pid": 4242, "cwd": 7}),        # cwd not a string
+            "not json"]):
+        cfg, reg = setup(tmp_path / str(i))
+        cfg.sessions_dir = sd / str(i)
+        if content is not None:
+            cfg.sessions_dir.mkdir(parents=True)
+            (cfg.sessions_dir / "4242.json").write_text(content)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = main(["submit", "b1", "--"], env=ENV, cfg=cfg, box_factory=FakeBox,
+                      cwd="/shell/cwd")
+        assert rc == 0 and reg.get("b1", "j1", S1).cwd == "/shell/cwd", content
 
 
 def test_submit_claude_pid_zero_and_bad(tmp_path):
@@ -258,7 +294,7 @@ def test_submit_wait_after_inner_separator_is_forwarded(tmp_path):
 def test_submit_registry_oserror_warns_and_returns_0(tmp_path):
     # catches: a traceback and exit 1 for a job that is already queued
     (tmp_path / "f").write_text("")
-    cfg = WakeConfig(state_dir=tmp_path / "f" / "state")
+    cfg = WakeConfig(state_dir=tmp_path / "f" / "state", sessions_dir=tmp_path / "sessions")
     FakeBox.made = []
     FakeBox.result, FakeBox.shown = cp(0, "j1\n"), None
     rc, out, err = run(["submit", "b1", "--"], cfg, ENV)
@@ -331,7 +367,7 @@ def row(i, state="running", **kw):
 
 def wait_setup(tmp_path, rounds, ids=("j1",), alive=True):
     WaitBox.rounds, WaitBox.calls = rounds, 0
-    cfg = WakeConfig(state_dir=tmp_path / "state")
+    cfg = WakeConfig(state_dir=tmp_path / "state", sessions_dir=tmp_path / "sessions")
     reg = Registry(tmp_path / "state")
     for i in ids:
         reg.put(Record(job_id=i, box="b1", prefix="/p", session_id=S1, claude_pid=1,
