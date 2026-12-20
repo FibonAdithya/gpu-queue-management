@@ -135,13 +135,24 @@ one of the owner's own repos with
 and never by editing `gpuq.toml` or restarting the runner. For any other repo
 it exits 2 and prints the command for the owner to run.
 
+Without `--venv`, the new project gets the venv the box's existing projects
+share. When the box has no projects yet, or its projects use different venvs,
+there is nothing to copy, so `add-project` fails and you must pass
+`--venv <path of the box's venv>`. Read the venvs the box already uses with
+
+    ssh <box> '. <prefix>/env.sh && cat "$GPUQ_CONFIG"'
+
+or, when that does not settle it, ask the owner which venv to use.
+
 If you close this session before the job ends, a timer on the laptop resumes
 it headless (`claude -p --resume`) when the job finishes, with a restricted
 tool set (the allowlist is `WakeConfig.allowed_tools` in
 `src/gpuqueue/remote/config.py`). So before you stop, leave a note in the repo
 saying what to do with the result. In a headless resume, do not start a
 background wait; the job has already ended, so read it with
-`gpuq-remote show` and `log`.
+`gpuq-remote show` and `log`. A headless resume is stopped after 30 minutes.
+That cap counts wall-clock time, so if the laptop is suspended during a
+resume, the suspended time counts too and the resume can be stopped early.
 
 On the laptop, `gpuq`, `gpu-claim` and `gpuq-runner` are on PATH because
 `install-wake.sh` installs the package. They do nothing useful there: the
