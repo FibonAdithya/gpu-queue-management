@@ -614,3 +614,19 @@ def test_add_project_default_notifier_passes_name_when_and_message(tmp_path):
     msg, when, name = out_file.read_text().split("|")[-3:]
     assert (when, name) == (cfg.notify_when, "gpuq-add-project")
     assert OWN in msg and "b1" in msg
+
+
+def test_submit_returning_recorded_id_leaves_record_unchanged(tmp_path):
+    # catches: unconditional reg.put on a --dedupe-key resubmit, which resets a resuming
+    # record to waiting and drops its resume handle and final result
+    cfg, reg = setup(tmp_path, result=cp(0, "j1\n"))
+    before = Record(job_id="j1", box="a", prefix="/p", session_id=S1, claude_pid=7,
+                    cwd="/start", submitted_at=5.0, status="resuming",
+                    final={"state": "done", "exit_code": 0},
+                    resume={"pid": 99, "started_at": 10.0}, resumed_at=10.0)
+    reg.put(before)
+    rc, out, err = run(["submit", "a", "--", "--dedupe-key", "k", "--", "python", "x.py"],
+                       cfg, ENV)
+    assert (rc, out) == (0, "j1\n")
+    assert "already recorded" in err
+    assert reg.get("a", "j1", S1) == before

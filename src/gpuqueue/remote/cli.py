@@ -97,6 +97,13 @@ def _submit(a, cfg, reg, env, box_factory, now, cwd) -> int:
              f"when {job_id} ends")
         return 0
     try:
+        # `gpuq submit --dedupe-key` can return the id of a job already recorded for this
+        # session; overwriting that record would reset a `resuming` record to `waiting` and
+        # drop its resume handle and final result
+        if reg.get(a.box, job_id, session) is not None:
+            _err(f"job {job_id} on {a.box} was already recorded for this session; "
+                 "its record is left unchanged")
+            return 0
         reg.put(Record(job_id=job_id, box=a.box, prefix=prefix, session_id=session,
                        claude_pid=_claude_pid(env), cwd=_session_cwd(cfg, env, session, cwd),
                        submitted_at=now()))
