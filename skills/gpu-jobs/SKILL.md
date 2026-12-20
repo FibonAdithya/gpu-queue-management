@@ -147,6 +147,10 @@ On the laptop, `gpuq`, `gpu-claim` and `gpuq-runner` are on PATH because
 `install-wake.sh` installs the package. They do nothing useful there: the
 queue is on the box.
 
+`install-wake.sh` installs a copy of the code, not a link to the checkout, so
+the timer keeps running the commit that was installed. After pulling a change
+to `gpuq-remote`, re-run `./install-wake.sh` from the repo.
+
 Without `gpuq-remote`, do it by hand over ssh. The queue is a directory on
 the box, so everything goes through ssh. Source
 the box's `env.sh` first in every command. It is written by `bootstrap.sh`

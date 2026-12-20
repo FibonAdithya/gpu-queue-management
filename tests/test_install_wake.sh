@@ -31,9 +31,13 @@ rc=$?
 check "install-wake.sh exists and is executable" "[ -x '$script' ]"
 # catches: a --dry-run that exits non-zero
 check "--dry-run exits 0" "[ $rc -eq 0 ]"
-# catches: dropping the editable install, or installing the wrong directory
-check "dry-run prints the uv tool install line" \
-  "grep -qF 'uv tool install --python 3.12 --force --editable $repo' '$out'"
+# catches: an editable install (the timer would run whatever the checkout has
+# checked out), or installing the wrong directory
+check "dry-run prints the non-editable uv tool install line" \
+  "grep -qxF '+ uv tool install --force --python 3.12 $repo' '$out'"
+# catches: not saying which commit is installed
+check "dry-run prints the commit it installs" \
+  "grep -qF 'installing gpuq-remote from $repo at commit $(git -C "$repo" rev-parse --short HEAD)' '$out'"
 # catches: writing the units to the wrong directory
 check "dry-run names both unit paths" \
   "grep -qF '$HOME/.config/systemd/user/gpuq-wake.service' '$out' &&
@@ -78,21 +82,43 @@ cp "$repo"/systemd/gpuq-wake.* "$tmp/copy/systemd/"
 cp "$script" "$tmp/copy/install-wake.sh"
 (cd "$tmp/copy" && bash install-wake.sh --dry-run) > "$tmp/bare.out" 2>&1
 check "runs by bare name from its own directory" \
-  "grep -qF 'uv tool install --python 3.12 --force --editable $tmp/copy' '$tmp/bare.out'"
+  "grep -qxF '+ uv tool install --force --python 3.12 $tmp/copy' '$tmp/bare.out'"
+# catches: failing (set -e) when the directory is not a git checkout
+check "outside a git checkout it warns and still installs" \
+  "grep -qF 'not a git checkout' '$tmp/bare.out'"
 # catches: installing without uv
 check "missing uv fails with a message" \
   "! env PATH='$tmp/home/.local/bin:$nobin' '$nobin/bash' '$script' --dry-run >'$tmp/nu.out' 2>&1 &&
    grep -q \"'uv'\" '$tmp/nu.out'"
 
-# catches: allowing an editable install from a path that disappears with the worktree
-mkdir -p "$HOME/.worktrees" "$HOME/.local/state/x"
-ln -s "$repo" "$HOME/.worktrees/x"
-bash "$HOME/.worktrees/x/install-wake.sh" --dry-run > "$tmp/wt.out" 2>&1; wt=$?
-check "refuses (exit 2) under ~/.worktrees/" "[ $wt -eq 2 ]"
-check "refusal says why" "grep -qi 'worktree' '$tmp/wt.out'"
-ln -s "$repo" "$HOME/.local/state/x/r"
-bash "$HOME/.local/state/x/r/install-wake.sh" --dry-run > "$tmp/st.out" 2>&1; st=$?
-check "refuses (exit 2) under ~/.local/state/" "[ $st -eq 2 ]"
+# A git copy whose origin/main is an older commit, to check the warnings.
+g="$tmp/gitcopy"
+mkdir -p "$g/systemd"
+cp "$repo"/systemd/gpuq-wake.* "$g/systemd/"
+cp "$script" "$g/install-wake.sh"
+gc() { git -C "$g" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@" >/dev/null 2>&1; }
+gc init -q
+gc add install-wake.sh systemd
+gc commit -q --no-verify -m one
+gc update-ref refs/remotes/origin/main HEAD
+bash "$g/install-wake.sh" --dry-run > "$tmp/g1.out" 2>&1; g1=$?
+# catches: warning about a clean checkout at origin/main
+check "clean checkout at origin/main: exit 0, no warning" \
+  "[ $g1 -eq 0 ] && ! grep -q 'warning' '$tmp/g1.out'"
+echo x >> "$g/install-wake.sh"
+gc commit -q --no-verify -am two
+echo dirty > "$g/untracked.txt"
+bash "$g/install-wake.sh" --dry-run > "$tmp/g2.out" 2>&1; g2=$?
+# catches: failing instead of warning, or no warning when HEAD is not origin/main
+check "HEAD ahead of origin/main: exit 0 and a warning" \
+  "[ $g2 -eq 0 ] && grep -qF 'is not origin/main' '$tmp/g2.out'"
+# catches: no warning for a dirty tree, whose changes the copy includes
+check "dirty tree: a warning" "grep -qF 'uncommitted changes' '$tmp/g2.out'"
+gc update-ref -d refs/remotes/origin/main
+bash "$g/install-wake.sh" --dry-run > "$tmp/g3.out" 2>&1; g3=$?
+# catches: failing or warning when there is no origin/main at all
+check "no origin/main: exit 0, no origin warning" \
+  "[ $g3 -eq 0 ] && ! grep -q 'origin/main' '$tmp/g3.out'"
 
 check "shellcheck-clean (skipped if absent)" \
   "! command -v shellcheck >/dev/null || shellcheck '$script' '$repo/tests/test_install_wake.sh'"

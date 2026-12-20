@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # install-wake.sh — install the gpuq wake timer on this laptop.
 #
-# Installs this checkout as the `gpuq-remote` tool, writes the systemd user
-# units, enables the timer, then checks that the pieces work the way the
-# timer will use them (no ssh agent, a minimal PATH).
+# Installs a copy of this checkout's code as the `gpuq-remote` tool, writes
+# the systemd user units, enables the timer, then checks that the pieces work
+# the way the timer will use them (no ssh agent, a minimal PATH). The install
+# is not editable, so the timer keeps running the commit installed here until
+# this script is run again; re-run it after pulling a change to gpuq-remote.
 #
 # Usage: ./install-wake.sh [--dry-run] [BOX ...]
 #   BOX        an ssh alias gpuq-remote submits to; each gets an ssh check
@@ -11,27 +13,14 @@
 set -euo pipefail
 
 here="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-physical="$(cd "$here" && pwd -P)"
 dry=0
 boxes=()
 for arg in "$@"; do
   case "$arg" in
     --dry-run) dry=1 ;;
-    -h|--help) sed -n '2,10p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help) sed -n '2,12p' "${BASH_SOURCE[0]}"; exit 0 ;;
     -*) echo "install-wake.sh: unknown option $arg" >&2; exit 2 ;;
     *) boxes+=("$arg") ;;
-  esac
-done
-
-# An editable install points at this directory, so it breaks when the
-# directory is removed, as worktrees are.
-for dir in "$here" "$physical"; do
-  case "$dir" in
-    "$HOME"/.worktrees/*|"$HOME"/.local/state/*)
-      echo "install-wake.sh: $dir is a worktree path that goes away; an editable" >&2
-      echo "install from it breaks when the worktree is removed. Run it from a" >&2
-      echo "normal checkout of the repo instead." >&2
-      exit 2 ;;
   esac
 done
 
@@ -78,7 +67,23 @@ run() {
   if [ "$dry" = 0 ]; then "$@"; fi
 }
 
-run uv tool install --python 3.12 --force --editable "$here"
+# Say which commit gets installed, and warn when it is not the reviewed one:
+# a non-editable install copies the tree as it is now, uncommitted changes
+# included.
+if commit="$(git -C "$here" rev-parse --short HEAD 2>/dev/null)"; then
+  echo "installing gpuq-remote from $here at commit $commit"
+  if [ -n "$(git -C "$here" status --porcelain 2>/dev/null)" ]; then
+    echo "install-wake.sh: warning: $here has uncommitted changes; they are installed too" >&2
+  fi
+  if main="$(git -C "$here" rev-parse --verify -q origin/main 2>/dev/null)" &&
+     [ "$main" != "$(git -C "$here" rev-parse HEAD)" ]; then
+    echo "install-wake.sh: warning: commit $commit is not origin/main ($(git -C "$here" rev-parse --short origin/main))" >&2
+  fi
+else
+  echo "install-wake.sh: warning: $here is not a git checkout; cannot say which commit is installed" >&2
+fi
+
+run uv tool install --force --python 3.12 "$here"
 
 service_text="$(render "$here/systemd/gpuq-wake.service")"
 timer_text="$(render "$here/systemd/gpuq-wake.timer")"
