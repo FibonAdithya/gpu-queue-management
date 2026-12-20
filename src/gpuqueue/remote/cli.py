@@ -266,7 +266,7 @@ class UsageError(Exception):
 
 def main(argv=None, *, env=os.environ, cfg: WakeConfig | None = None, box_factory=Box,
          notifier=None, now=time.time, cwd=None, sleep=time.sleep,
-         session_alive=None) -> int:
+         session_alive=None, claude_runner=None) -> int:
     p = argparse.ArgumentParser(prog="gpuq-remote")
     sub = p.add_subparsers(dest="cmd", required=True)
     # submit's arguments are forwarded verbatim, including a literal `--`, which
@@ -280,7 +280,8 @@ def main(argv=None, *, env=os.environ, cfg: WakeConfig | None = None, box_factor
     lg.add_argument("--lines", type=int, default=None)
     wt = sub.add_parser("wait", help="wait for jobs to finish and print their results")
     wt.add_argument("jobs", nargs="+", metavar="ID", help="ID or BOX:ID")
-    sub.add_parser("wake-tick", help="poll boxes and settle job states (run by the timer)")
+    sub.add_parser("wake-tick", help="poll boxes, settle job states and resume ended sessions "
+                                       "(run by the timer)")
     ap = sub.add_parser("add-project", help="add one of the owner's own repos to a box's queue")
     ap.add_argument("box")
     ap.add_argument("name")
@@ -309,12 +310,12 @@ def main(argv=None, *, env=os.environ, cfg: WakeConfig | None = None, box_factor
         if a.cmd == "add-project":
             return _add_project(a, cfg, reg, env, box_factory, notifier)
         if a.cmd == "wake-tick":
-            from .wake import tick
+            from .wake import ClaudeRunner, tick
             notify = notifier or (lambda name, msg: notify_owner(cfg, name, msg))
             alive = session_alive or (lambda sid: liveness.session_alive(
                 sid, cfg.sessions_dir, cfg.proc_root))
             tick(reg, cfg, box_factory=box_factory, now=now(), notifier=notify,
-                 claude_runner=None, session_alive=alive)
+                 claude_runner=claude_runner or ClaudeRunner(cfg), session_alive=alive)
             return 0
         if a.cmd == "wait":
             alive = session_alive or (lambda sid: liveness.session_alive(
