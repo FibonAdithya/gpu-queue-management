@@ -92,11 +92,13 @@ hand. From a checkout of gpu-queue-management on the machine you ssh from
   because it has no Python 3.11 or newer. Tell the owner and stop.
 
 The queue only runs jobs for projects declared in the box's `gpuq.toml`, and
-installing gpuq declares none. **Do not add a `[project.<name>]` block
-yourself.** A project block decides how much GitHub access the box holds,
-and anyone who can queue a job on the box can use it, so that is the
-owner's decision. Stop and ask the owner, naming the box, the project and
-its git remote. Submit only once the owner has declared it.
+installing gpuq declares none. **Do not edit `gpuq.toml` yourself or restart
+the runner.** A project block decides how much GitHub access the box holds,
+and anyone who can queue a job on the box can use it. From the laptop, add
+one of the owner's own repos with `gpuq-remote add-project` (see "Submitting
+to a box from another machine"). For any other repo, or when `gpuq-remote`
+is not installed, stop and ask the owner, naming the box, the project and
+its git remote. Submit only once the project has been declared.
 
 ## Submitting to a box from another machine
 

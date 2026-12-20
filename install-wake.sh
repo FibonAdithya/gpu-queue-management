@@ -10,7 +10,7 @@
 #   --dry-run  print the commands and unit files; change nothing
 set -euo pipefail
 
-here="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+here="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 physical="$(cd "$here" && pwd -P)"
 dry=0
 boxes=()
@@ -40,20 +40,48 @@ if [ -z "$claude_bin" ]; then
   echo "install-wake.sh: 'claude' is not on PATH; the timer could not resume sessions." >&2
   exit 1
 fi
-claude_dir="${claude_bin%/*}"
+uv_bin="$(command -v uv || true)"
+if [ -z "$uv_bin" ]; then
+  echo "install-wake.sh: 'uv' is not on PATH; it is needed to install gpuq-remote." >&2
+  exit 1
+fi
 
 unit_dir="$HOME/.config/systemd/user"
-render() { local t; t="$(<"$1")"; printf '%s\n' "${t//@CLAUDE_DIR@/$claude_dir}"; }
+# The unit's PATH: directories of claude, uv and gpuq-remote, without
+# repeats, then the system directories. Before `uv tool install` runs,
+# gpuq-remote may not exist (always the case under --dry-run), so it is
+# assumed to land in ~/.local/bin, where uv puts tool executables.
+path_dirs() {
+  local seen=":" d out="" remote_bin
+  remote_bin="$(command -v gpuq-remote || true)"
+  for d in "${claude_bin%/*}" "${uv_bin%/*}" "${remote_bin:+${remote_bin%/*}}" "$HOME/.local/bin"; do
+    [ -n "$d" ] || continue
+    case "$seen" in *":$d:"*) continue ;; esac
+    seen="$seen$d:"
+    out="${out:+$out:}$d"
+  done
+  printf '%s' "$out"
+}
+# Replace @PATH_DIRS@ by splitting on it, so characters in the directories
+# (such as & under bash 5.2 pattern replacement) are copied literally.
+render() {
+  local t before after
+  t="$(<"$1")"
+  before="${t%%@PATH_DIRS@*}"
+  after="${t#*@PATH_DIRS@}"
+  if [ "$before" = "$t" ]; then printf '%s\n' "$t"
+  else printf '%s%s%s\n' "$before" "$(path_dirs)" "$after"; fi
+}
 
 run() {
   echo "+ $*"
   if [ "$dry" = 0 ]; then "$@"; fi
 }
 
+run uv tool install --python 3.12 --force --editable "$here"
+
 service_text="$(render "$here/systemd/gpuq-wake.service")"
 timer_text="$(render "$here/systemd/gpuq-wake.timer")"
-
-run uv tool install --python 3.12 --force --editable "$here"
 
 for name in gpuq-wake.service gpuq-wake.timer; do
   echo "+ write $unit_dir/$name"
