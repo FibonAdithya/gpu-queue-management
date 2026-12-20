@@ -6,13 +6,11 @@ it is given with it.
 
 ## Result
 
-Every step we could check from the laptop passed. The one check we did not make is whether the
-Telegram message for each wake arrived, which plan Task 11 asks for: the notify command returned
-success each time, but nobody looked at Telegram. An open session got its result from a background
-`gpuq-remote wait`. A closed session was resumed by the timer, submitted a follow-up job from
-inside the resume, and was resumed again when that job finished, keeping its session id both
-times. `gpuq-remote add-project` added a project to tig-adi, and the runner admitted a job for it
-without a restart.
+Every step passed. The owner confirmed afterwards that the Telegram messages arrived. An open
+session got its result from a background `gpuq-remote wait`. A closed session was resumed by the
+timer, submitted a follow-up job from inside the resume, and was resumed again when that job
+finished, keeping its session id both times. `gpuq-remote add-project` added a project to tig-adi,
+and the runner admitted a job for it without a restart.
 
 | claim | value | MEASURED / ESTIMATED | command or file | when |
 |---|---|---|---|---|
@@ -29,7 +27,7 @@ without a restart.
 | `add-project` adds a project and clones it without a runner restart | `added wake-smoke`, checkout at `0764333`, runner still MainPID 3431983 | MEASURED | `gpuq-remote add-project tig-adi wake-smoke --remote https://github.com/FibonAdithya/wgan-synthetic.git --venv /home/adi/gpuq/venvs/wgan-synthetic --prefix /home/adi/gpuq` | 17:33 |
 | the runner admits a job for the new project | `wake-smoke-1` `done`, stdout `SMOKE-OK` | MEASURED | `gpuq submit --project wake-smoke …` on tig-adi | 17:33 |
 | owner notifications | notify command returned success for both wakes and for `add-project` | MEASURED | `notified: true` in both records; `add-project` printed no "could not notify" | 17:38 |
-| the Telegram messages arrived | not checked from here | ESTIMATED (unverified) | owner's Telegram | — |
+| the Telegram messages arrived | yes, for both wakes and for `add-project` | MEASURED (seen by the owner) | owner's Telegram, confirmed by the owner in chat | 2026-12-20 |
 
 ## How we ran it
 
