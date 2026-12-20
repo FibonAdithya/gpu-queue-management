@@ -36,17 +36,22 @@ def _quote(label: str, value: str) -> str:
     return f'"{value}"'
 
 
+def _abs(path) -> str:
+    return os.path.abspath(os.path.expanduser(path))
+
+
 def add_project(config_path: Path, name: str, remote: str,
                 checkout: Path | None = None, venv: Path | None = None,
                 commit_artifacts: bool = False, clone=None) -> AddResult:
-    config_path = Path(os.path.abspath(config_path))
+    # a `~/x` path arrives literally over ssh, unexpanded by any shell
+    config_path = Path(_abs(config_path))
     if not _NAME.fullmatch(name):
         raise ValueError(f"project name must match [A-Za-z0-9_-]{{1,64}}: {name!r}")
     if checkout is None:
         checkout = config_path.parent / "checkouts" / name
-    checkout = Path(os.path.abspath(checkout))
+    checkout = Path(_abs(checkout))
     if venv is not None:
-        venv = Path(os.path.abspath(venv))
+        venv = Path(_abs(venv))
     q_remote = _quote("remote", remote)
     q_checkout = _quote("checkout", str(checkout))
     q_venv = _quote("venv", str(venv)) if venv is not None else None

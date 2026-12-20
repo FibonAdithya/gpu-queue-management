@@ -195,3 +195,18 @@ def test_clone_oserror_is_clone_error(tmp_path):
     res = add_project(p, "b", URL, clone=nogit)
     assert "git not found" in res.clone_error
     assert "b" in load_config(p).projects
+
+
+def test_tilde_paths_are_expanded(tmp_path, monkeypatch):
+    # catches: os.path.abspath without expanduser, which turns a literal `~/x` (as it
+    # arrives over ssh, unexpanded by any shell) into <cwd>/~/x
+    home = tmp_path / "home"
+    home.mkdir()
+    write_cfg(home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    res = add_project(Path("~/gpuq.toml"), "b", URL, checkout=Path("~/co/b"),
+                      venv=Path("~/v"), clone=fake_clone([]))
+    assert (res.project.checkout, res.project.venv) == (home / "co" / "b", home / "v")
+    assert load_config(home / "gpuq.toml").projects["b"].checkout == home / "co" / "b"
+    assert not (tmp_path / "~").exists()
