@@ -39,8 +39,11 @@ class WakeConfig:
     ssh_timeout_s: int = 60
     log_tail_lines: int = 50
     log_tail_bytes: int = 8192
+    # BatchMode: the timer's service has no terminal and no ssh agent, so a password or
+    # host-key prompt must fail at once. install-wake.sh checks ssh to this host.
     notify_cmd: list[str] = field(
-        default_factory=lambda: ["ssh", "hermes-vm", "~/.local/bin/remind-owner"])
+        default_factory=lambda: ["ssh", "-o", "BatchMode=yes", "hermes-vm",
+                                 "~/.local/bin/remind-owner"])
     notify_when: str = "1m"
     default_prefix: str = "/workspace"
 

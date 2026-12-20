@@ -49,6 +49,9 @@ check "dry-run prints the enable line" \
 check "dry-run prints one ssh check per box" \
   "grep -qF 'systemd-run --user --wait --collect ssh -o BatchMode=yes tig-adi true' '$out' &&
    grep -qF 'systemd-run --user --wait --collect ssh -o BatchMode=yes box2 true' '$out'"
+# catches: no check that the owner can be notified, or one with an agent/prompt
+check "dry-run prints the notify-host ssh check" \
+  "grep -qxF '+ systemd-run --user --wait --collect ssh -o BatchMode=yes hermes-vm true' '$out'"
 check "dry-run prints the other two checks" \
   "grep -qF 'gpuq-remote --help' '$out' &&
    grep -qF 'systemctl --user list-timers gpuq-wake.timer' '$out'"

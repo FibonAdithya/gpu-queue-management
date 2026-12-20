@@ -119,6 +119,12 @@ for box in "${boxes[@]}"; do
   verify "ssh to $box without an agent" \
     systemd-run --user --wait --collect ssh -o BatchMode=yes "$box" true
 done
+# The owner is notified over ssh to this host (the default notify_cmd in
+# src/gpuqueue/remote/config.py); without it, a stuck or failed resume
+# reaches nobody.
+notify_host=hermes-vm
+verify "ssh to $notify_host (owner notifications) without an agent" \
+  systemd-run --user --wait --collect ssh -o BatchMode=yes "$notify_host" true
 echo "+ systemctl --user list-timers gpuq-wake.timer"
 if [ "$dry" = 0 ]; then
   timers="$(systemctl --user list-timers gpuq-wake.timer 2>&1 || true)"

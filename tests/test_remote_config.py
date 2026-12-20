@@ -17,7 +17,10 @@ def test_defaults_match_spec(tmp_path):
     assert cfg.resume_mode == "print"
     assert cfg.wait_poll_s == 30 and cfg.ssh_timeout_s == 60
     assert cfg.log_tail_lines == 50 and cfg.log_tail_bytes == 8192
-    assert cfg.notify_cmd == ["ssh", "hermes-vm", "~/.local/bin/remind-owner"]
+    # catches: ssh without BatchMode, which waits on a password or host-key prompt that the
+    # timer's service cannot answer
+    assert cfg.notify_cmd == ["ssh", "-o", "BatchMode=yes", "hermes-vm",
+                              "~/.local/bin/remind-owner"]
     assert cfg.notify_when == "1m" and cfg.default_prefix == "/workspace"
     assert cfg.claude_bin == "claude" and cfg.proc_root == Path("/proc")
     assert cfg.state_dir == Path.home() / ".local/state/gpuq-wake"
