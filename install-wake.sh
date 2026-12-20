@@ -12,7 +12,13 @@
 #   --dry-run  print the commands and unit files; change nothing
 set -euo pipefail
 
-here="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# The script's directory, in plain bash: nothing outside bash runs before
+# the claude and uv checks below, so a PATH without coreutils still reaches
+# their messages (bash 5.3 also makes `cd ""` an error, which a missing
+# `dirname` would produce). A bare `bash install-wake.sh` has no slash.
+src="${BASH_SOURCE[0]}"
+case "$src" in */*) src_dir="${src%/*}" ;; *) src_dir=. ;; esac
+here="$(cd -- "${src_dir:-/}" && pwd)"
 dry=0
 boxes=()
 for arg in "$@"; do
