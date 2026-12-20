@@ -475,6 +475,35 @@ def test_timeout_stops_and_fails(tmp_path):
     assert len([m for _, m in notes.calls if "job j1" in m]) == 1
 
 
+def test_resume_that_survives_sigkill_is_reported_once(tmp_path):
+    # catches: a SIGKILLed resume that never exits keeping its session `resuming` forever
+    # with no notice; a notice before SIGKILL was sent; marking it sent when the notifier
+    # failed; a notice on every tick; releasing the records while the process may still run
+    h = {**HANDLE, "started_at": NOW - 1801}
+    reg = mk(tmp_path, status="resuming", final=done("j1"), resume=h)
+    mk(tmp_path, "j2", status="resuming", final=done("j2"), resume=h)
+    c = cfg(tmp_path)
+    runner, notes = Runner(), Notes()
+    due(reg, c, NOW, runner, alive(False), notes)          # SIGTERM
+    due(reg, c, NOW + 120, runner, alive(False), notes)    # SIGKILL
+    assert [f for _, f in runner.stops] == [False, True]
+    assert notes.calls == []
+    failing = Notes(ok=False)
+    due(reg, c, NOW + 240, runner, alive(False), failing)  # still running: notice fails
+    assert [n for n, _ in failing.calls] == ["gpuq-wake"]
+    assert not reg.get("a", "j1", S1).resume.get("stuck_notified")
+    due(reg, c, NOW + 360, runner, alive(False), notes)    # notice retried, sent
+    assert [n for n, _ in notes.calls] == ["gpuq-wake"]
+    msg = notes.calls[0][1]
+    assert "could not be stopped" in msg and "pid 50" in msg and S1 in msg
+    due(reg, c, NOW + 480, runner, alive(False), notes)
+    assert len(notes.calls) == 1
+    for job in ("j1", "j2"):
+        r = reg.get("a", job, S1)
+        assert r.status == "resuming" and r.resume["stuck_notified"] is True
+    assert runner.starts == []
+
+
 def test_running_resume_within_cap_left_alone(tmp_path):
     # catches: stopping a resume before its time cap
     reg = mk(tmp_path, status="resuming", final=done("j1"),

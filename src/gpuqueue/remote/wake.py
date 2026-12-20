@@ -283,7 +283,7 @@ def _send(notifier, name: str, msg: str) -> bool:
         return False
 
 
-def _poll_resumes(reg: Registry, cfg: WakeConfig, now: float, runner) -> None:
+def _poll_resumes(reg: Registry, cfg: WakeConfig, now: float, runner, notifier) -> None:
     for sid, recs in _by_session([r for r in reg.all() if r.status == "resuming"]).items():
         handle = recs[0].resume
         if not isinstance(handle, dict):  # the tick died between marking and starting
@@ -303,13 +303,32 @@ def _poll_resumes(reg: Registry, cfg: WakeConfig, now: float, runner) -> None:
                 continue
             # The records stay `resuming` until the process is gone, so no second resume
             # of the session can start while this one may still write its transcript.
+            changes = {}
+            if (stopped and handle.get("killed_at") is not None
+                    and handle.get("stuck_notified") is not True):
+                # SIGKILL went out on an earlier tick and the process is still there
+                msg = (f"gpuq wake: the headless resume of session {sid} (pid "
+                       f"{handle.get('pid')}, in {recs[0].cwd}) could not be stopped: it "
+                       f"is still running after SIGKILL. Its jobs stay `resuming`, so no "
+                       f"other resume of the session starts until it exits.")
+                if _send(notifier, "gpuq-wake", msg):
+                    changes["stuck_notified"] = True
+                else:
+                    _err(f"could not tell the owner that the resume of {sid} could not be "
+                         "stopped; will retry next tick")
+            signalled = False
             try:
                 runner.stop(handle, force=stopped)
+                signalled = True
             except Exception as e:
                 _err(f"session {sid}: stopping the resume failed: {type(e).__name__}: {e}")
             if not stopped:
+                changes["stopped_at"] = now
+            elif signalled and handle.get("killed_at") is None:
+                changes["killed_at"] = now
+            if changes:
                 for r in recs:
-                    _set(reg, r, "resuming", resume={**handle, "stopped_at": now})
+                    _set(reg, r, "resuming", resume={**handle, **changes})
             continue
         if stopped:
             status = "resume_failed"
@@ -418,6 +437,6 @@ def _notify_resumes(reg: Registry, cfg: WakeConfig, now: float, notifier) -> Non
 def resume_due(reg: Registry, cfg: WakeConfig, now: float, *, box_factory, claude_runner,
                session_alive, notifier) -> None:
     """Called with the registry lock held by `tick`, so it never takes the lock itself."""
-    _poll_resumes(reg, cfg, now, claude_runner)
+    _poll_resumes(reg, cfg, now, claude_runner, notifier)
     _start_resumes(reg, cfg, now, box_factory, claude_runner, session_alive, notifier)
     _notify_resumes(reg, cfg, now, notifier)
