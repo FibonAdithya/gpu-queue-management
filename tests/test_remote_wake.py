@@ -1,4 +1,5 @@
 import io
+import threading
 from contextlib import redirect_stderr
 
 from gpuqueue.remote.cli import main
@@ -91,7 +92,7 @@ def test_box_gone_after_window(tmp_path):
     assert reg.get("a", "j1", S1).status == "box_gone"
     assert len(notes.calls) == 1
     name, msg = notes.calls[0]
-    assert name == "gpuq-box-gone" and "j1" in msg and S1 in msg and "a" in msg
+    assert name == "gpuq-box-gone" and "job j1" in msg and S1 in msg and "box a," in msg
     settle(reg, c, Boxes(fail=SshFailed("down")), NOW + 120, notes)
     assert len(notes.calls) == 1
 
@@ -192,10 +193,16 @@ def test_failed_notification_is_logged_not_raised(tmp_path):
 def test_overlapping_tick_exits_immediately(tmp_path):
     reg = mk(tmp_path)
     boxes = Boxes({"a": []})
+    t = threading.Thread(target=tick, args=(reg, cfg(tmp_path)), kwargs=dict(
+        box_factory=boxes, now=NOW, notifier=Notes(), claude_runner=None,
+        session_alive=None), daemon=True)
     with reg.lock() as held:
         assert held
-        tick(reg, cfg(tmp_path), box_factory=boxes, now=NOW, notifier=Notes(),
-             claude_runner=None, session_alive=None)
+        t.start()
+        t.join(timeout=5)
+        finished = not t.is_alive()
+    t.join(timeout=5)  # release: a blocking tick would proceed once the lock is freed
+    assert finished
     assert boxes.made == []
 
 
@@ -213,3 +220,52 @@ def test_wake_tick_cli(tmp_path):
     rc = main(["wake-tick"], env={}, cfg=cfg(tmp_path), box_factory=Boxes({"a": [row]}),
               notifier=Notes(), now=lambda: NOW)
     assert rc == 0 and reg.get("a", "j1", S1).final == row
+
+
+def test_bad_box_does_not_stop_other_boxes(tmp_path):
+    # catches: catching only SshFailed/ValueError around a group's poll
+    reg = mk(tmp_path, "j1", box="bad")
+    mk(tmp_path, "j2", box="good", session=S2)
+    row = {"id": "j2", "state": "done"}
+    for bad in ([None], RuntimeError("boom")):
+        class F(Boxes):
+            def __call__(self, alias, prefix, timeout_s=60):
+                if alias == "bad":
+                    if isinstance(bad, Exception):
+                        raise bad
+                    return type("B", (), {"list_jobs": lambda s: bad})()
+                return super().__call__(alias, prefix, timeout_s)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            tick(reg, cfg(tmp_path), box_factory=F({"good": [row]}), now=NOW, notifier=Notes(),
+                 claude_runner=None, session_alive=None)
+        assert reg.get("good", "j2", S2).final == row
+        assert reg.get("bad", "j1", S1).unreachable_since == NOW
+        assert "bad" in err.getvalue()
+
+
+def test_failed_box_gone_notification_is_retried_once_delivered(tmp_path):
+    # catches: notified set regardless of the send result, or never re-sent
+    reg = mk(tmp_path, unreachable_since=NOW - 21601)
+    c = cfg(tmp_path)
+    down = Boxes(fail=SshFailed("x"))
+    bad, good = Notes(ok=False), Notes()
+    with redirect_stderr(io.StringIO()):
+        settle(reg, c, down, NOW, bad)
+    r = reg.get("a", "j1", S1)
+    assert r.status == "box_gone" and r.notified is False
+    settle(reg, c, down, NOW + 120, good)
+    assert len(good.calls) == 1 and "j1" in good.calls[0][1]
+    assert reg.get("a", "j1", S1).notified is True
+    settle(reg, c, down, NOW + 240, good)
+    assert len(good.calls) == 1
+
+
+def test_two_new_box_gone_jobs_one_message(tmp_path):
+    # catches: one message per job
+    reg = mk(tmp_path, "j1", unreachable_since=NOW - 21601)
+    mk(tmp_path, "j2", session=S2, unreachable_since=NOW - 21601)
+    notes = Notes()
+    settle(reg, cfg(tmp_path), Boxes(fail=SshFailed("x")), NOW, notes)
+    assert len(notes.calls) == 1
+    assert "job j1" in notes.calls[0][1] and "job j2" in notes.calls[0][1]
