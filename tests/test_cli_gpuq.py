@@ -429,3 +429,57 @@ def test_kills_limit_zero_prints_no_entries(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "2791919" not in out
     assert "docker-abc.scope" not in out
+
+
+def test_project_add_exit_codes(tmp_path, monkeypatch, capsys):
+    # catches: returning 0 when the clone failed
+    from gpuqueue import projects
+    from gpuqueue.git_ops import GitError
+    cfg = tmp_path / "gpuq.toml"
+    cfg.write_text('[queue]\nroot = "/q"\n[project.a]\nremote = "r"\n'
+                   'checkout = "/c"\nvenv = "/v"\n')
+    monkeypatch.setattr(projects, "ensure_checkout", lambda p: None)
+    base = ["project", "add", "--config", str(cfg)]
+    assert main(base[:2] + ["b", "--remote", "u"] + base[2:]) == 0
+    assert f"checkout {tmp_path}/checkouts/b" in capsys.readouterr().out
+
+    def boom(p):
+        raise GitError("denied")
+    monkeypatch.setattr(projects, "ensure_checkout", boom)
+    capsys.readouterr()
+    assert main(base[:2] + ["c", "--remote", "u"] + base[2:]) == 4
+    assert "denied" in capsys.readouterr().err
+    assert main(base[:2] + ["b", "--remote", "u"] + base[2:]) == 2
+    assert main(base[:2] + ["a b", "--remote", "u"] + base[2:]) == 2
+
+
+@pytest.mark.parametrize("flag", ["--venv", "--checkout", "--remote"])
+def test_project_add_refuses_empty_value(tmp_path, monkeypatch, flag):
+    # catches: truthiness (`if args.venv`) treating "" as unset
+    from gpuqueue import projects
+    cfg = tmp_path / "gpuq.toml"
+    cfg.write_text('[queue]\nroot = "/q"\n[project.a]\nremote = "r"\n'
+                   'checkout = "/c"\nvenv = "/v"\n')
+    monkeypatch.setattr(projects, "ensure_checkout", lambda p: None)
+    argv = ["project", "add", "b", "--remote", "u", "--config", str(cfg)]
+    if flag in argv:
+        argv[argv.index(flag) + 1] = ""
+    else:
+        argv += [flag, ""]
+    before = cfg.read_text()
+    assert main(argv) == 2
+    assert cfg.read_text() == before
+
+
+def test_project_add_oserror_from_clone_exits_4(tmp_path, monkeypatch, capsys):
+    # catches: catching only GitError around the clone
+    from gpuqueue import projects
+    cfg = tmp_path / "gpuq.toml"
+    cfg.write_text('[queue]\nroot = "/q"\n[project.a]\nremote = "r"\n'
+                   'checkout = "/c"\nvenv = "/v"\n')
+
+    def nogit(p):
+        raise FileNotFoundError("git")
+    monkeypatch.setattr(projects, "ensure_checkout", nogit)
+    assert main(["project", "add", "b", "--remote", "u", "--config", str(cfg)]) == 4
+    assert "git" in capsys.readouterr().err

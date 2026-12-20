@@ -1,0 +1,14 @@
+# systemd/gpuq-wake.service — installed by install-wake.sh, not by hand.
+# The PATH placeholder below becomes the directories of `claude`, `uv` and
+# `gpuq-remote` found at install time; a resumed session runs the last two by
+# bare name.
+[Unit]
+Description=gpuq wake tick: resume Claude sessions whose GPU jobs have finished
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/gpuq-remote wake-tick
+# The tick starts each resume in its own session and exits. With the default
+# KillMode=control-group, systemd would kill those resumes when the tick ends.
+KillMode=process
+Environment=PATH=@PATH_DIRS@:/usr/local/bin:/usr/bin:/bin

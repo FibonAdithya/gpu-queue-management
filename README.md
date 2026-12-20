@@ -30,6 +30,8 @@ same box should get scheduling without reimplementing it.
 | `gpuq-runner` | Daemon kept alive by supervisor or systemd. Admits CPU jobs concurrently and GPU jobs against their declared VRAM, reaps dead claims, commits artifacts. |
 | `deploy.sh` | Takes a named ssh box to a *verified* installation: probes it, chooses the interpreter, runs `bootstrap.sh` there, then establishes what the box actually enforces. |
 | `bootstrap.sh` | Takes a bare box to a working runner, idempotently. Runs on the box; `deploy.sh` is what calls it. |
+| `gpuq-remote` | Laptop side. Submits jobs to a box over ssh, `wait` reports results to an open Claude session, and a timer (`wake-tick`) resumes ended sessions headless. |
+| `install-wake.sh` | Installs a copy of this checkout's `gpuq-remote` (not editable; it prints the commit and warns when that is not `origin/main` or the tree is dirty) and the systemd user timer on the laptop, then checks that ssh works without an agent. Re-run it after pulling a change to `gpuq-remote`. |
 | `bugreport.py` / `bugfiler.py` | When gpuq's own code raises, file a GitHub issue carrying the traceback and a dedup signature so a headless Claude Code run can open a PR against it. Off unless configured; see `docs/specs/2026-08-05-autofix-design.md`. |
 
 ## Status

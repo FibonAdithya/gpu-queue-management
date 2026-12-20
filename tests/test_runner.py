@@ -1,4 +1,5 @@
 import logging
+import os
 import json
 import threading
 import time
@@ -1637,3 +1638,114 @@ def test_a_void_scope_is_not_re_logged_every_tick(env, monkeypatch, caplog):
         r._reap()
 
     assert sum(path in m for m in caplog.messages) == 1
+
+
+# --- project reload ---------------------------------------------------------
+
+def _toml(tmp_path, projects=("a",), cpu_slots=4):
+    text = (f'[queue]\nroot = "{tmp_path / "queue"}"\ncpu_slots = {cpu_slots}\n')
+    for n in projects:
+        text += (f'\n[project.{n}]\nremote = "{tmp_path / "origin"}"\n'
+                 f'checkout = "{tmp_path / ("co-" + n)}"\n')
+    return text
+
+def _bump(path, step=[0]):
+    """Give the file an mtime it has not had before, whatever the fs clock."""
+    step[0] += 1
+    t = 2_000_000_000_000_000_000 + step[0] * 1_000_000_000
+    os.utime(path, ns=(t, t))
+
+def _reload_runner(tmp_path, projects=("a",), cpu_slots=4, with_path=True):
+    from gpuqueue.config import load_config
+    path = tmp_path / "gpuq.toml"
+    path.write_text(_toml(tmp_path, projects, cpu_slots))
+    cfg = load_config(path)
+    return (Runner(cfg, config_path=path) if with_path else Runner(cfg)), path
+
+def test_reload_adds_new_project(tmp_path):
+    # catches: reload never called, or mtime not compared
+    r, path = _reload_runner(tmp_path)
+    path.write_text(_toml(tmp_path, ("a", "b")))
+    _bump(path)
+    r._reload_projects()
+    assert set(r.cfg.projects) == {"a", "b"}
+
+def test_reload_keeps_other_settings(tmp_path):
+    # catches: replacing the whole cfg instead of only projects
+    r, path = _reload_runner(tmp_path)
+    path.write_text(_toml(tmp_path, ("a", "b"), cpu_slots=1))
+    _bump(path)
+    r._reload_projects()
+    assert r.cfg.cpu_slots == 4
+    assert "b" in r.cfg.projects
+
+def test_reload_bad_file_keeps_projects_and_logs_once(tmp_path, caplog):
+    # catches: crash on a bad file, or logging on every tick
+    r, path = _reload_runner(tmp_path)
+    before = dict(r.cfg.projects)
+    path.write_text("[project.b\nnot toml")
+    _bump(path)
+    with caplog.at_level(logging.ERROR, logger="gpuqueue.runner"):
+        r._reload_projects()
+        r._reload_projects()
+    errs = [x for x in caplog.records if x.levelno == logging.ERROR]
+    assert len(errs) == 1 and str(path) in errs[0].getMessage()
+    assert r.cfg.projects == before
+    _bump(path)
+    with caplog.at_level(logging.ERROR, logger="gpuqueue.runner"):
+        r._reload_projects()
+    errs = [x for x in caplog.records if x.levelno == logging.ERROR]
+    assert len(errs) == 2
+
+def test_reload_unchanged_mtime_does_not_read(tmp_path, caplog, monkeypatch):
+    # catches: re-reading the file every tick (chmod does nothing as root,
+    # so also count load_config calls)
+    r, path = _reload_runner(tmp_path)
+    calls = []
+    real = rn.load_config
+    monkeypatch.setattr(rn, "load_config",
+                        lambda p: calls.append(p) or real(p))
+    path.chmod(0o000)
+    try:
+        with caplog.at_level(logging.DEBUG, logger="gpuqueue.runner"):
+            r._reload_projects()
+            r._reload_projects()
+    finally:
+        path.chmod(0o644)
+    assert calls == []
+    assert caplog.records == []
+
+def test_reload_valid_toml_failing_in_load_config_does_not_raise(tmp_path, caplog):
+    # catches: narrowing the except back to ConfigError/OSError/TOMLDecodeError
+    r, path = _reload_runner(tmp_path)
+    before = dict(r.cfg.projects)
+    path.write_text(_toml(tmp_path, ("a",)).replace("cpu_slots = 4", 'cpu_slots = "abc"'))
+    _bump(path)
+    with caplog.at_level(logging.ERROR, logger="gpuqueue.runner"):
+        r.tick()
+        r.tick()
+    errs = [x for x in caplog.records if x.levelno == logging.ERROR
+            and "not reloading" in x.getMessage()]
+    assert len(errs) == 1
+    assert r.cfg.projects == before
+
+def test_no_config_path_means_no_reload(tmp_path):
+    # catches: a None path being dereferenced
+    r, _ = _reload_runner(tmp_path, with_path=False)
+    r._reload_projects()
+    assert set(r.cfg.projects) == {"a"}
+
+def test_pending_job_for_added_project_is_admitted_not_failed(tmp_path, monkeypatch):
+    # catches: reload placed after admit in tick, or not called from tick
+    monkeypatch.setenv("GPU_CLAIM_DIR", str(tmp_path / "claims"))
+    r, path = _reload_runner(tmp_path)
+    path.write_text(_toml(tmp_path, ("a", "b")))
+    _bump(path)
+    r.queue.submit(JobSpec.from_dict(dict(
+        id="jb", lane="cpu", project="b", commit="0" * 40, branch="main",
+        cmd=["true"], artifacts=[], timeout_s=30)))
+    seen = []
+    r._launch = lambda spec, project, *a, **k: seen.append(spec) or True
+    r.tick()
+    assert [s.id for s in seen] == ["jb"]
+    assert r.queue.list_state("failed") == []

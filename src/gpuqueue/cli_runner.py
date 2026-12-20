@@ -80,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     _warn_if_gpu_claim_disagrees(path, cfg)
 
-    runner = Runner(cfg)
+    runner = Runner(cfg, config_path=path)
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: runner.stop())
 

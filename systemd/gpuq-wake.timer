@@ -1,0 +1,12 @@
+# systemd/gpuq-wake.timer — installed by install-wake.sh, not by hand.
+[Unit]
+Description=Run the gpuq wake tick every 2 minutes
+
+[Timer]
+OnCalendar=*:0/2
+# Persistent applies only to OnCalendar, which is why this timer does not use
+# OnUnitActiveSec: a tick missed while the laptop slept runs when it wakes.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

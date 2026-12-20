@@ -16,6 +16,7 @@ dev = ["pytest>=8"]
 gpu-claim = "gpuqueue.cli_claim:main"
 gpuq = "gpuqueue.cli_gpuq:main"
 gpuq-runner = "gpuqueue.cli_runner:main"
+gpuq-remote = "gpuqueue.remote.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
