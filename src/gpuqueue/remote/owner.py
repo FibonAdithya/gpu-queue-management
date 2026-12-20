@@ -16,6 +16,10 @@ def repo_owner(url: str) -> str | None:
     for pat in _FORMS:
         m = pat.fullmatch(url)
         if m:
+            repo = m.group("repo")
+            repo = repo[:-4] if repo.endswith(".git") else repo
+            if repo in ("", ".", ".."):
+                return None
             return m.group("owner")
     return None
 

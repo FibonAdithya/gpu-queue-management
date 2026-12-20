@@ -563,3 +563,18 @@ def test_add_project_headless_box_restriction(tmp_path):
     rc, _, _ = run_n(["add-project", "a", "N", "--remote", OWN], cfg, ENV,
                      notifier=lambda n, m: True)
     assert rc == 0
+
+
+def test_add_project_default_notifier_passes_name_when_and_message(tmp_path):
+    # catches: swapped notify_owner arguments in the default notifier
+    import sys
+    out_file = tmp_path / "n.txt"
+    code = ("import sys; open(sys.argv[1],'w').write("
+            "'|'.join([sys.stdin.read(), sys.argv[2], sys.argv[3]]))")
+    cfg, reg = setup(tmp_path, result=cp(0, "added\n"))
+    cfg.notify_cmd = [sys.executable, "-c", code, str(out_file)]
+    rc, _, err = run_n(["add-project", "b1", "N", "--remote", OWN], cfg)
+    assert rc == 0, err
+    msg, when, name = out_file.read_text().split("|")[-3:]
+    assert (when, name) == (cfg.notify_when, "gpuq-add-project")
+    assert OWN in msg and "b1" in msg

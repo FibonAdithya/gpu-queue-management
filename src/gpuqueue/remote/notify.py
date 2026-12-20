@@ -22,7 +22,8 @@ def notify_owner(cfg: WakeConfig, name: str, message: str, run=subprocess.run) -
         return False
     try:
         r = run(cfg.notify_cmd + [cfg.notify_when, name], input=_clean(message),
-                capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.SubprocessError):
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=60)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
     return r.returncode == 0

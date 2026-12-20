@@ -21,7 +21,9 @@ def test_owner_forms_accepted(url):
     "git@github.com:FibonAdithyaX/r.git", "https://github.com/FibonAdithya.evil/r",
     "https://evil.com/FibonAdithya/r", "https://github.com.evil.com/FibonAdithya/r",
     "https://user@github.com/FibonAdithya/r", "file:///FibonAdithya/r", "",
+    "https://github.com/FibonAdithya/..", "https://github.com/FibonAdithya/.",
+    "https://github.com/FibonAdithya/..git", "git@github.com:FibonAdithya/.git",
 ])
 def test_owner_check_refuses_lookalikes(url):
-    # catches: a prefix match on the owner; a host suffix/substring match; userinfo accepted
+    # catches: `.`/`..` as a repo; a prefix match on the owner; a host suffix/substring match; userinfo accepted
     assert not is_owner_repo(url, O)

@@ -43,3 +43,27 @@ def test_notify_refuses_unsafe_name_or_when():
     run, calls = _runner()
     assert notify_owner(WakeConfig(notify_when="1m; id"), "ok", "m", run=run) is False
     assert calls == []
+
+
+def test_notify_non_ascii_message_and_valueerror():
+    # catches: dropping encoding="utf-8"/errors="replace"; ValueError escaping
+    seen = {}
+
+    def run(argv, **kw):
+        seen.update(kw)
+        kw["input"].encode("ascii", errors=kw.get("errors", "strict")) \
+            if kw.get("encoding") is None else None
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    cfg = WakeConfig()
+    assert notify_owner(cfg, "n", "repo é日本 box", run=run) is True
+    assert seen["encoding"] == "utf-8" and seen["errors"] == "replace"
+    # a run that encodes strictly as ASCII, as the real call would under an ASCII locale
+    def strict(argv, **kw):
+        if kw.get("encoding") is None:
+            kw["input"].encode("ascii")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    assert notify_owner(cfg, "n", "é", run=strict) is True
+
+    def bad(argv, **kw):
+        raise ValueError("x")
+    assert notify_owner(cfg, "n", "m", run=bad) is False
