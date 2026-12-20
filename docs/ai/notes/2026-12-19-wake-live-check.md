@@ -1,15 +1,18 @@
 # Live check of the gpuq wake timer (plan Task 11)
 
-Run on 2026-12-20, 17:30–17:38 UTC. We ran it from the laptop against tig-adi, at `main` `1a3bdf8`
+Run on 2026-12-20, 17:29–17:39 UTC. We ran it from the laptop against tig-adi, at `main` `1a3bdf8`
 (the merge of PR #31). Every result below is MEASURED in that run, and the command that produced
 it is given with it.
 
 ## Result
 
-Every step passed. An open session got its result from a background `gpuq-remote wait`. A closed
-session was resumed by the timer, submitted a follow-up job from inside the resume, and was resumed
-again when that job finished, keeping its session id both times. `gpuq-remote add-project` added a
-project to tig-adi, and the runner admitted a job for it without a restart.
+Every step we could check from the laptop passed. The one check we did not make is whether the
+Telegram message for each wake arrived, which plan Task 11 asks for: the notify command returned
+success each time, but nobody looked at Telegram. An open session got its result from a background
+`gpuq-remote wait`. A closed session was resumed by the timer, submitted a follow-up job from
+inside the resume, and was resumed again when that job finished, keeping its session id both
+times. `gpuq-remote add-project` added a project to tig-adi, and the runner admitted a job for it
+without a restart.
 
 | claim | value | MEASURED / ESTIMATED | command or file | when |
 |---|---|---|---|---|
@@ -51,8 +54,8 @@ because its GitHub repo no longer exists.
 
 - `deploy.sh` at `1a3bdf8` reports `gpuq list nonzero FAIL` for tig-adi, although `gpuq list`
   exits 0 there. Its verify step exports `GPUQ_CONFIG` but not `QUEUE_ROOT`, so `gpuq list`
-  falls back to `/workspace/queue` and gets permission denied. The owner's uncommitted change on
-  `feat/cpu-only-boxes` adds the missing export.
+  falls back to `/workspace/queue` and gets permission denied. A change on
+  `feat/cpu-only-boxes`, not yet committed on 2026-12-20, adds the missing export.
 - The journal also shows a `hermes-wiki` process left in the wake unit's cgroup after a tick.
   It is the `SessionEnd` hook in `~/.claude/settings.json` (`hermes-wiki session-end`, 10 s
   timeout), which the resumed session runs as it exits. `KillMode=process` leaves it running, as
