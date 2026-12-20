@@ -100,7 +100,53 @@ its git remote. Submit only once the owner has declared it.
 
 ## Submitting to a box from another machine
 
-The queue is a directory on the box, so everything goes through ssh. Source
+If `gpuq-remote` is installed on this machine, use it. It runs the ssh
+commands below for you, and it can deliver the result back to this session:
+
+    id=$(gpuq-remote submit <box> --prefix <prefix> -- \
+      --project <name> --commit <sha> --branch <branch> --lane cpu \
+      --artifact out/summary.json -- python -m src.analyse)
+    gpuq-remote wait "$id"        # run this with run_in_background
+
+The first `--` is required and is not forwarded. What follows it is
+`gpuq submit`'s own arguments, including its own `--` before the job command.
+`<prefix>` is the box's install prefix; without `--prefix` it uses the
+configured default. `submit` prints the job id. It refuses `--wait`; use `gpuq-remote wait` instead. Exit 3 means
+ssh failed, and the job may still have been queued, so check with
+`gpuq-remote show` before submitting again.
+
+Start `gpuq-remote wait` with `run_in_background` right after you submit, so
+you are told when the job ends. For a sweep, pass every id to one wait:
+`gpuq-remote wait id1 id2 id3` (ids can be `BOX:ID`). Its exit code is 0 when
+all jobs are done, 1 when any failed or was orphaned, 2 for an unknown id, and
+3 when it gave up. To look at a job yourself:
+
+    gpuq-remote show "$id"
+    gpuq-remote log "$id" [--stderr] [--lines N]
+
+A job for a project the box does not know fails with "unknown project". Add
+one of the owner's own repos with
+
+    gpuq-remote add-project <box> <name> --remote <url> [--checkout P] \
+      [--venv P] [--commit-artifacts] [--prefix P]
+
+and never by editing `gpuq.toml` or restarting the runner. For any other repo
+it exits 2 and prints the command for the owner to run.
+
+If you close this session before the job ends, a timer on the laptop resumes
+it headless (`claude -p --resume`) when the job finishes, with a restricted
+tool set (the allowlist is `WakeConfig.allowed_tools` in
+`src/gpuqueue/remote/config.py`). So before you stop, leave a note in the repo
+saying what to do with the result. In a headless resume, do not start a
+background wait; the job has already ended, so read it with
+`gpuq-remote show` and `log`.
+
+On the laptop, `gpuq`, `gpu-claim` and `gpuq-runner` are on PATH because
+`install-wake.sh` installs the package. They do nothing useful there: the
+queue is on the box.
+
+Without `gpuq-remote`, do it by hand over ssh. The queue is a directory on
+the box, so everything goes through ssh. Source
 the box's `env.sh` first in every command. It is written by `bootstrap.sh`
 at the install prefix (`/workspace` unless the box was deployed with
 another), and without it `gpuq` is either not on PATH or reading the wrong
