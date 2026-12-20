@@ -20,7 +20,8 @@ mkdir -p "$tmp/uvdir"
 printf '#!/bin/sh\nexit 0\n' > "$tmp/uvdir/uv"
 chmod +x "$tmp/uvdir/uv"
 export HOME="$tmp/home"
-export PATH="$tmp/home/.local/bin:$tmp/uvdir:$PATH"
+# Not the inherited PATH: under `uv run` it holds a venv with its own gpuq-remote.
+export PATH="$tmp/home/.local/bin:$tmp/uvdir:/usr/bin:/bin"
 
 script="$repo/install-wake.sh"
 out="$tmp/dry.out"
