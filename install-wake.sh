@@ -36,14 +36,13 @@ if [ -z "$uv_bin" ]; then
 fi
 
 unit_dir="$HOME/.config/systemd/user"
-# The unit's PATH: directories of claude, uv and gpuq-remote, without
-# repeats, then the system directories. Before `uv tool install` runs,
-# gpuq-remote may not exist (always the case under --dry-run), so it is
-# assumed to land in ~/.local/bin, where uv puts tool executables.
+# The unit's PATH: directories of claude, uv and ~/.local/bin (where
+# `uv tool install` puts gpuq-remote and where ExecStart points), without
+# repeats, then the system directories. Not `command -v gpuq-remote`: that
+# can find a project venv's copy earlier on PATH.
 path_dirs() {
-  local seen=":" d out="" remote_bin
-  remote_bin="$(command -v gpuq-remote || true)"
-  for d in "${claude_bin%/*}" "${uv_bin%/*}" "${remote_bin:+${remote_bin%/*}}" "$HOME/.local/bin"; do
+  local seen=":" d out=""
+  for d in "${claude_bin%/*}" "${uv_bin%/*}" "$HOME/.local/bin"; do
     [ -n "$d" ] || continue
     case "$seen" in *":$d:"*) continue ;; esac
     seen="$seen$d:"

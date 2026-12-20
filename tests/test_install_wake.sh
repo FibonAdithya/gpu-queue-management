@@ -71,6 +71,16 @@ check "service PATH has the claude, uv and ~/.local/bin directories, once each" 
 check "service runs gpuq-remote wake-tick" \
   "grep -qxF 'ExecStart=%h/.local/bin/gpuq-remote wake-tick' '$out'"
 
+# catches: taking the unit PATH's gpuq-remote directory from `command -v
+# gpuq-remote`, which finds a project venv's copy when one is earlier on PATH
+mkdir -p "$tmp/venv/bin"
+printf '#!/bin/sh\nexit 0\n' > "$tmp/venv/bin/gpuq-remote"
+chmod +x "$tmp/venv/bin/gpuq-remote"
+env PATH="$tmp/venv/bin:$PATH" bash "$script" --dry-run > "$tmp/venv.out" 2>&1
+check "a venv gpuq-remote earlier on PATH stays out of the unit PATH" \
+  "grep -qxF 'Environment=PATH=$HOME/.local/bin:$tmp/uvdir:/usr/local/bin:/usr/bin:/bin' '$tmp/venv.out' &&
+   ! grep -qF '$tmp/venv' '$tmp/venv.out'"
+
 # catches: installing without claude on PATH
 nobin="$tmp/nobin"; mkdir -p "$nobin"
 ln -s "$(command -v bash)" "$nobin/bash"
