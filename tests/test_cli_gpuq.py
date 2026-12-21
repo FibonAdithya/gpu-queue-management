@@ -506,3 +506,11 @@ def test_show_job_out_is_absolute_for_a_relative_queue_root(tmp_path, monkeypatc
     capsys.readouterr()
     assert main(["show", "j3"]) == 0
     assert json.loads(capsys.readouterr().out)["job_out"] == str(tmp_path / "out" / "j3")
+
+def test_show_job_out_uses_the_stored_id_for_an_odd_lookup(root, capsys):
+    # `find` does not validate the id it is given, so `../pending/j4` finds
+    # j4's spec. `show` must still print it, with the stored id's directory.
+    main(["submit", "--project", "p", "--commit", "abc", "--branch", "main", "--id", "j4", "--", "true"])
+    capsys.readouterr()
+    assert main(["show", "../pending/j4"]) == 0
+    assert json.loads(capsys.readouterr().out)["job_out"] == str(root.parent / "out" / "j4")

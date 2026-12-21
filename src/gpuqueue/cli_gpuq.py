@@ -139,9 +139,10 @@ def _cmd_show(args) -> int:
                       "stdout_log": str(out), "stderr_log": str(err),
                       # Printed whether or not the directory exists yet (a
                       # pending job, or one from before job directories).
-                      # No ValueError guard: `find` only succeeds for an id
-                      # stored by `submit`, which `JobSpec.validate` checks.
-                      "job_out": str(job_out_dir(q.root.absolute(), args.id))},
+                      # From the stored id, not `args.id`: `find` does not
+                      # validate its argument, so `../pending/j1` finds j1,
+                      # while every stored id passed `JobSpec.validate`.
+                      "job_out": str(job_out_dir(q.root.absolute(), spec.id))},
                      indent=2))
     return 0
 
