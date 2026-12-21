@@ -8,7 +8,7 @@ from pathlib import Path
 from ..config import ConfigError
 
 DEFAULT_PATH = Path("~/.config/gpuq-wake/config.toml")
-_PATH_FIELDS = ("state_dir", "sessions_dir", "proc_root")
+_PATH_FIELDS = ("state_dir", "sessions_dir", "proc_root", "reports_dir")
 _NOTES = "docs/ai/notes/2026-12-19-bg-resume-check.md"
 
 
@@ -46,6 +46,13 @@ class WakeConfig:
                                  "~/.local/bin/remind-owner"])
     notify_when: str = "1m"
     default_prefix: str = "/workspace"
+    report_url_base: str = "http://127.0.0.1:8765/reports/"
+    reports_dir: Path | None = None
+
+    def __post_init__(self):
+        # here, not in load_wake_config: tests build WakeConfig(state_dir=...) directly
+        if self.reports_dir is None:
+            self.reports_dir = Path(self.state_dir) / "reports"
 
 
 def load_wake_config(path: Path | None = None) -> WakeConfig:

@@ -84,3 +84,18 @@ def test_allowed_tools_default_not_shared():
     a, b = WakeConfig(), WakeConfig()
     a.allowed_tools.append("x")
     assert "x" not in b.allowed_tools
+
+
+def test_reports_dir_defaults_under_state_dir(tmp_path):
+    assert WakeConfig(state_dir=tmp_path / "s").reports_dir == tmp_path / "s" / "reports"
+    assert WakeConfig(state_dir=tmp_path, reports_dir=tmp_path / "r").reports_dir == tmp_path / "r"
+    assert WakeConfig().report_url_base == "http://127.0.0.1:8765/reports/"
+    p = tmp_path / "c.toml"
+    p.write_text('reports_dir = "~/r"\nreport_url_base = "http://x/"\n')
+    cfg = load_wake_config(p)
+    assert cfg.reports_dir == Path("~/r").expanduser() and cfg.report_url_base == "http://x/"
+    p.write_text("reports_dir = 3\n")
+    with pytest.raises(ConfigError):
+        load_wake_config(p)
+    p.write_text(f'state_dir = "{tmp_path}/st"\n')
+    assert load_wake_config(p).reports_dir == tmp_path / "st" / "reports"
