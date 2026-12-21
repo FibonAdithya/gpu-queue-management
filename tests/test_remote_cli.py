@@ -456,6 +456,23 @@ def test_orphaned_counts_final_after_window(tmp_path):
     assert clock.t - 1000.0 == cfg.orphan_final_after_s  # 60 polls of 30 s, not fewer
 
 
+def test_wait_delivered_live_stores_final(tmp_path):
+    # catches: delivering live without keeping the final row (report job would look unfinished)
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j1", "done", exit_code=0)]])
+    rc, out, err = run_wait(cfg, clock, alive)
+    rec = reg.get("b1", "j1", S1)
+    assert rc == 0 and rec.status == "delivered_live"
+    assert rec.final["state"] == "done" and rec.final["exit_code"] == 0
+
+
+def test_wait_orphaned_final_stored_as_orphaned(tmp_path):
+    # catches: storing the raw orphaned row, whose state is still "running"
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j1", orphaned=True)]])
+    rc, out, err = run_wait(cfg, clock, alive)
+    rec = reg.get("b1", "j1", S1)
+    assert rec.status == "delivered_live" and rec.final["state"] == "orphaned"
+
+
 def test_session_gone_exits_without_marking(tmp_path):
     # catches: marking delivered_live without the liveness check
     cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j1", "done", exit_code=0)]],

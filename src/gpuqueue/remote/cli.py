@@ -229,6 +229,8 @@ def _wait(a, cfg, reg, env, box_factory, now, sleep, alive) -> int:
                 rec = reg.get(box, j, session)
                 if rec is not None and rec.status == "waiting":
                     rec.status = "delivered_live"
+                    if rec.final is None:  # a final the tick wrote stays
+                        rec.final = finals[(box, j)]
                     reg.put(rec)
     if gone:
         return 3
