@@ -2,7 +2,7 @@ import json
 
 from gpuqueue.remote.registry import Record
 from gpuqueue.remote.reports import (
-    DueReport, check_report_file, check_title, due_reports, load_registration, record_final, report_id, report_section,
+    DueReport, check_report_file, report_cwd, check_title, due_reports, load_registration, record_final, report_id, report_section,
     reports_of, startable)
 
 S1 = "11111111-1111-4111-8111-111111111111"
@@ -254,3 +254,17 @@ def test_check_file_allows_local_link_and_text_with_http(tmp_path):
     # catches: refusing every href/http mention
     p = _f(tmp_path, '<html><a href="https://x.org">see</a> http://y <link rel=icon href="data:,">')
     assert check_report_file(p, tmp_path) is None
+
+
+def test_check_file_data_src_is_not_a_src_attribute(tmp_path):
+    # catches: \bsrc matching inside data-src
+    p = _f(tmp_path, '<html><img data-src="https://x/a.png"><img src="data:,">')
+    assert check_report_file(p, tmp_path) is None
+
+
+def test_report_cwd_is_first_by_box_then_job_id():
+    # catches: taking records[0] of an unsorted list
+    a = rec("j1", box="gpu-2", cwd="/two")
+    b = rec("j2", box="gpu", cwd="/one")
+    c = rec("j1", box="gpu", cwd="/zero")
+    assert report_cwd([a, b, c]) == "/zero"

@@ -18,7 +18,7 @@ SUMMARY_MAX = 300
 
 _URL = r"""\s*["']?\s*(?:https?:|//)"""
 _BAD_URLS = [
-    (re.compile(r"\bsrc\s*=" + _URL, re.I), "an external URL in a src attribute"),
+    (re.compile(r"(?<![\w-])src\s*=" + _URL, re.I), "an external URL in a src attribute"),
     (re.compile(r"<link\b[^>]*?\bhref\s*=" + _URL, re.I), "an external URL in a link href"),
     (re.compile(r"\burl\(" + _URL, re.I), "an external URL in a CSS url()"),
     (re.compile(r"@import\b\s*(?:url\(\s*)?[\"']?\s*(?:https?:|//)", re.I),
@@ -85,6 +85,11 @@ def reports_of(recs: list[Record]) -> dict[str, list[Record]]:
     return out
 
 
+def report_cwd(records: list[Record]) -> str:
+    """The directory of a report: the cwd of its first record by (box, job_id)."""
+    return sorted(records, key=lambda r: (r.box, r.job_id))[0].cwd
+
+
 def due_reports(all_recs: list[Record], reports_dir: Path) -> list[DueReport]:
     """Reports whose jobs have all ended, with at least one finished job, and at least one
     job that the registered report does not cover yet."""
@@ -98,7 +103,7 @@ def due_reports(all_recs: list[Record], reports_dir: Path) -> list[DueReport]:
         if all((r.box, r.job_id) in done for r in recs):
             continue
         recs = sorted(recs, key=lambda r: (r.box, r.job_id))
-        due.append(DueReport(rid, recs[0].report_title, recs[0].session_id, recs[0].cwd, recs))
+        due.append(DueReport(rid, recs[0].report_title, recs[0].session_id, report_cwd(recs), recs))
     return sorted(due, key=lambda d: d.report_id)
 
 

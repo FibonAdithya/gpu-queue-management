@@ -851,8 +851,8 @@ def test_register_data_uri_img_allowed(tmp_path):
 def test_register_relative_path(tmp_path):
     # catches: resolving a relative --path against the record cwd or the real process cwd
     cfg, reg, cwd, f = rsetup(tmp_path)
-    rc, *_ = rrun(["report-register", RID, "--path", "reports/x.html", "--summary", "s"], cfg,
-                  cwd=str(cwd))
+    rc, *_ = rrun(["report-register", RID, "--path", "x.html", "--summary", "s"], cfg,
+                  cwd=str(cwd / "reports"))
     assert rc == 0
     assert load_registration(cfg.reports_dir, RID)["path"] == str(f)
 
@@ -939,3 +939,50 @@ def test_register_notify_failure_still_zero(tmp_path):
     cfg, reg, cwd, f = rsetup(tmp_path)
     rc, _, err, _ = rrun(reg_args(f), cfg, notifier=lambda n, m: False)
     assert rc == 0 and "could not notify" in err and reg_file(cfg).exists()
+
+
+def test_register_checks_against_the_cwd_due_report_gives(tmp_path):
+    # catches: register and the due prompt using different cwds (agreement test; the glob
+    # order of Registry.all() happens to equal the (box, job_id) order, see test_report_cwd)
+    from gpuqueue.remote.reports import due_reports
+    cfg, reg = setup(tmp_path)
+    good, other = tmp_path / "good", tmp_path / "other"
+    for d in (good, other):
+        d.mkdir()
+    (good / "x.html").write_text("<html>")
+    fin = {"state": "done"}
+    reg.put(rrec("j1", box="gpu", final=fin, cwd=str(good)))
+    reg.put(rrec("j1", box="gpu-2", final=fin, cwd=str(other)))
+    due = due_reports(reg.all(), cfg.reports_dir)
+    assert due[0].cwd == str(good)
+    rc, _, err, _ = rrun(reg_args(good / "x.html"), cfg)
+    assert rc == 0, err
+
+
+def test_register_registration_write_failure_is_rc2(tmp_path):
+    # catches: a traceback when reports_dir cannot be created
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x")
+    cfg.reports_dir = blocker / "reports"
+    rc, _, err, _ = rrun(reg_args(f), cfg)
+    assert rc == 2 and "could not write the registration" in err
+
+
+def test_register_record_cwd_symlink_accepted(tmp_path):
+    # catches: not resolving the record cwd before the is_relative_to check
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    link = tmp_path / "link"
+    link.symlink_to(cwd)
+    r = reg.get("b1", "j1", S1)
+    r.cwd = str(link)
+    reg.put(r)
+    rc, _, err, _ = rrun(reg_args(f), cfg)
+    assert rc == 0, err
+
+
+def test_register_final_row_without_state(tmp_path):
+    # catches: KeyError on a final row with no state
+    cfg, reg, cwd, f = rsetup(tmp_path, [rrec("j1", final={"exit_code": 0})])
+    rc, *_ = rrun(reg_args(f), cfg)
+    assert rc == 0 and load_registration(cfg.reports_dir, RID)["jobs"][0]["state"] is None

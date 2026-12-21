@@ -19,7 +19,7 @@ from .notify import notify_owner
 from .owner import is_owner_repo
 from .registry import Record, Registry
 from .reports import (
-    SUMMARY_MAX, check_report_file, check_title, load_registration, record_final, reports_of,
+    SUMMARY_MAX, check_report_file, check_title, load_registration, record_final, report_cwd, reports_of,
     write_registration)
 from .result import is_final, result_text
 from .ssh import Box, SshFailed
@@ -296,7 +296,7 @@ def _report_register(a, cfg, reg, env, notifier, now, cwd) -> int:
     if not summary or len(summary) > SUMMARY_MAX:
         _err(f"summary must be 1 to {SUMMARY_MAX} characters")
         return 2
-    rcwd = recs[0].cwd
+    rcwd = report_cwd(recs)
     path = Path(a.path)
     if not path.is_absolute():
         path = Path(cwd if cwd is not None else os.getcwd()) / path
@@ -310,7 +310,7 @@ def _report_register(a, cfg, reg, env, notifier, now, cwd) -> int:
             fin = r.final or {}
             commit = fin.get("commit")
             jobs.append({"box": r.box, "job_id": r.job_id,
-                         "state": fin["state"] if r.final is not None else "box_gone",
+                         "state": fin.get("state") if r.final is not None else "box_gone",
                          "commit": commit if isinstance(commit, str) else None})
     try:
         g = subprocess.run(["git", "-C", rcwd, "rev-parse", "HEAD"],
@@ -326,7 +326,11 @@ def _report_register(a, cfg, reg, env, notifier, now, cwd) -> int:
              "session_id": session.lower(), "jobs": jobs, "report_commit": commit,
              "created_at": created if isinstance(created, (int, float)) else t,
              "updated_at": t}
-    write_registration(cfg.reports_dir, entry)
+    try:
+        write_registration(cfg.reports_dir, entry)
+    except OSError as e:
+        _err(f"could not write the registration: {e}")
+        return 2
     url = cfg.report_url_base + a.report_id
     print(cfg.reports_dir / f"{a.report_id}.json")
     print(url)
