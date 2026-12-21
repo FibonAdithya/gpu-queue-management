@@ -16,6 +16,7 @@ from . import liveness
 from .notify import notify_owner
 from .owner import is_owner_repo
 from .registry import Record, Registry
+from .reports import check_title
 from .result import is_final, result_text
 from .ssh import Box, SshFailed
 
@@ -69,6 +70,15 @@ def _submit(a, cfg, reg, env, box_factory, now, cwd) -> int:
              "submit, then use `gpuq-remote wait`")
         return 2
     session = env.get("CLAUDE_CODE_SESSION_ID")
+    if a.report is not None:
+        bad = check_title(a.report)
+        if bad:
+            _err(bad)
+            return 2
+        if not session:
+            _err("--report needs CLAUDE_CODE_SESSION_ID, which is not set, so the report "
+                 "could not be tied to a session; nothing was submitted")
+            return 2
     if session:
         allowed = headless_boxes(reg, session)
         if allowed is not None and a.box not in allowed:
@@ -106,7 +116,7 @@ def _submit(a, cfg, reg, env, box_factory, now, cwd) -> int:
             return 0
         reg.put(Record(job_id=job_id, box=a.box, prefix=prefix, session_id=session,
                        claude_pid=_claude_pid(env), cwd=_session_cwd(cfg, env, session, cwd),
-                       submitted_at=now()))
+                       submitted_at=now(), report_title=a.report))
     except (ValueError, OSError) as e:
         _err(f"job {job_id} was queued but not recorded, so no session will be woken: {e}")
     return 0
@@ -264,7 +274,7 @@ def _add_project(a, cfg, reg, env, box_factory, notifier) -> int:
     return r.returncode
 
 
-_USAGE = "usage: gpuq-remote submit BOX [--prefix PREFIX] -- <arguments for gpuq submit>"
+_USAGE = "usage: gpuq-remote submit BOX [--prefix PREFIX] [--report TITLE] -- <arguments for gpuq submit>"
 
 
 def _parse_submit(rest: list[str]):
@@ -274,19 +284,23 @@ def _parse_submit(rest: list[str]):
         raise UsageError("missing `--` before the gpuq submit arguments")
     i = rest.index("--")
     own, fwd = rest[:i], rest[i + 1:]
-    prefix, pos, k = None, [], 0
+    prefix, report, pos, k = None, None, [], 0
     while k < len(own):
         x = own[k]
         if x == "--prefix" and k + 1 < len(own):
             prefix, k = own[k + 1], k + 2
         elif x.startswith("--prefix="):
             prefix, k = x[len("--prefix="):], k + 1
+        elif x == "--report" and k + 1 < len(own):
+            report, k = own[k + 1], k + 2
+        elif x.startswith("--report="):
+            report, k = x[len("--report="):], k + 1
         else:
             pos.append(x)
             k += 1
     if len(pos) != 1 or pos[0].startswith("-"):
         raise UsageError("expected exactly one BOX before `--`")
-    return argparse.Namespace(cmd="submit", prefix=prefix, box=pos[0], args=fwd)
+    return argparse.Namespace(cmd="submit", prefix=prefix, report=report, box=pos[0], args=fwd)
 
 
 class UsageError(Exception):

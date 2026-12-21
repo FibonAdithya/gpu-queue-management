@@ -630,3 +630,57 @@ def test_submit_returning_recorded_id_leaves_record_unchanged(tmp_path):
     assert (rc, out) == (0, "j1\n")
     assert "already recorded" in err
     assert reg.get("a", "j1", S1) == before
+
+
+TITLE = "lr sweep, \"v2\" — naïve $X"
+
+
+def test_submit_report_flag_recorded_and_not_forwarded(tmp_path):
+    # catches: forwarding --report to gpuq; not storing the title (either flag form)
+    for rep in (["--report", TITLE], [f"--report={TITLE}"]):
+        cfg, reg = setup(tmp_path)
+        rc, _, _ = run(["submit", *rep, "boxA", "--", *FWD], cfg, ENV)
+        assert rc == 0
+        assert FakeBox.made[-1].gpuq_calls == [["submit", *FWD]]
+        assert reg.get("boxA", "j1", S1).report_title == TITLE
+
+
+def test_submit_report_after_separator_is_forwarded_not_parsed(tmp_path):
+    # catches: parsing --report inside the gpuq submit arguments
+    cfg, reg = setup(tmp_path)
+    run(["submit", "boxA", "--", "--report", "x"], cfg, ENV)
+    assert FakeBox.made[0].gpuq_calls == [["submit", "--report", "x"]]
+    assert reg.get("boxA", "j1", S1).report_title is None
+
+
+def test_submit_report_without_session_refused_before_submit(tmp_path):
+    # catches: submitting and then failing to record the title
+    cfg, reg = setup(tmp_path)
+    rc, _, err = run(["submit", "--report", "t", "boxA", "--", *FWD], cfg, {})
+    assert rc == 2 and "CLAUDE_CODE_SESSION_ID" in err
+    assert FakeBox.made == []
+
+
+def test_submit_report_bad_title_refused_before_submit(tmp_path):
+    # catches: skipping check_title, or checking it after box_factory
+    for bad in ("x\ny", "", "a" * 81):
+        cfg, reg = setup(tmp_path)
+        rc, _, err = run(["submit", "--report", bad, "boxA", "--", *FWD], cfg, ENV)
+        assert rc == 2 and err.startswith("gpuq-remote:")
+        assert FakeBox.made == []
+
+
+def test_submit_without_report_leaves_title_none(tmp_path):
+    cfg, reg = setup(tmp_path)
+    run(["submit", "boxA", "--", *FWD], cfg, ENV)
+    assert reg.get("boxA", "j1", S1).report_title is None
+
+
+def test_old_record_without_report_title_loads(tmp_path):
+    cfg, reg = setup(tmp_path)
+    run(["submit", "boxA", "--", *FWD], cfg, ENV)
+    p = reg._path("boxA", "j1", S1)
+    d = json.loads(p.read_text())
+    del d["report_title"]
+    p.write_text(json.dumps(d))
+    assert reg.get("boxA", "j1", S1).report_title is None

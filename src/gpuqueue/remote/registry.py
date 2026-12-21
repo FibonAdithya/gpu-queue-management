@@ -37,6 +37,7 @@ class Record:
     resumed_at: float | None = None
     resume_exit: int | None = None
     notified: bool = False
+    report_title: str | None = None
 
 
 def _check(box: str, job_id: str, session_id: str) -> None:
