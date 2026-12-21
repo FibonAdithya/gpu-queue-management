@@ -849,9 +849,10 @@ class Runner:
             self._fail_running(spec, f"job directories: {e}")
             # A name that is not one path component is the caller's mistake
             # (a hand-edited `[project.*]` key), not a gpuq bug. A directory
-            # gpuq cannot create under its own prefix may be one.
+            # gpuq cannot create under its own prefix may be one. Filed as
+            # `execute`: `signature()` drops any phase outside `PHASES`.
             if isinstance(e, OSError):
-                self._report_bug(e, "jobdirs", spec)
+                self._report_bug(e, "execute", spec)
             return False
         out_log, err_log = self.queue.log_paths(spec.id)
         job_env = {"GPUQ_JOB_ID": spec.id,

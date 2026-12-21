@@ -1808,3 +1808,17 @@ def test_bad_project_name_fails_the_job_without_creating_dirs(env, filed, tmp_pa
     assert not r.queue.work_dir("j1").exists()
     assert filed == []   # the caller's mistake, not a gpuq bug
 
+
+def test_job_dirs_os_error_fails_the_job_and_files_a_bug(env, filed, tmp_path):
+    # A plain file where `out/` should be: gpuq cannot create its own
+    # directory, which may be a gpuq bug, so it is filed -- under a phase
+    # `signature()` accepts, or the report is silently dropped.
+    r, sha = env
+    _enable(r)
+    (tmp_path / "out").write_text("not a directory")
+    submit(r, sha, "j1", ["true"])
+    drain(r)
+    failed = json.loads((r.queue.root / "failed" / "j1.json").read_text())
+    assert failed["error"].startswith("job directories:")
+    assert not r.queue.work_dir("j1").exists()
+    assert [c["phase"] for c in filed] == ["execute"]
