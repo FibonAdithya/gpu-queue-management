@@ -875,3 +875,17 @@ def test_resume_end_message_not_written_without_reply(tmp_path):
     due(reg, cfg(tmp_path), NOW, Runner(), alive(False), notes)
     [(_, msg)] = notes.calls
     assert f'report "{TITLE}" was not written: (no reply)' in msg.splitlines()
+
+
+def test_two_due_reports_of_one_session_share_one_resume(tmp_path):
+    # catches: a second due report of the session replacing the first in the prompt
+    reg = Registry(tmp_path / "state")
+    for job, title in (("j1", "report one"), ("j2", "report two")):
+        reg.put(Record(job_id=job, box="a", prefix="/w", session_id=S1, claude_pid=1,
+                       cwd="/x", submitted_at=NOW - 100, final=done(job), report_title=title))
+    runner = Runner()
+    due(reg, cfg(tmp_path), NOW, runner, alive(False))
+    assert len(runner.starts) == 1
+    prompt = runner.starts[0][2]
+    assert 'report "report one"' in prompt and 'report "report two"' in prompt
+    assert prompt.count("is due ---") == 2

@@ -20,7 +20,7 @@ from .owner import is_owner_repo
 from .registry import Record, Registry
 from .reports import (
     SUMMARY_MAX, check_report_file, check_title, due_reports, load_registration, record_final,
-    report_cwd, report_section, reports_of, startable, write_registration)
+    report_cwd, report_section, report_url, reports_of, startable, write_registration)
 from .result import is_final, result_text
 from .ssh import Box, SshFailed
 
@@ -338,7 +338,7 @@ def _report_register(a, cfg, reg, env, notifier, now, cwd) -> int:
     except OSError as e:
         _err(f"could not write the registration: {e}")
         return 2
-    url = cfg.report_url_base + a.report_id
+    url = report_url(cfg.report_url_base, a.report_id)
     print(cfg.reports_dir / f"{a.report_id}.json")
     print(url)
     if headless_boxes(reg, session) is None:

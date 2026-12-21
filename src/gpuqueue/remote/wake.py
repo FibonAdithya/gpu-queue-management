@@ -17,7 +17,7 @@ from . import liveness
 from .config import WakeConfig
 from .registry import Record, Registry
 from .reports import (DueReport, _registered_jobs, due_reports, load_registration,
-                      report_section, reports_of, startable)
+                      report_section, report_url, reports_of, startable)
 from .result import is_final, poll_states, result_text
 
 MISSING_CONFIRM_S = 120
@@ -452,7 +452,7 @@ def _notify_resumes(reg: Registry, cfg: WakeConfig, now: float, notifier) -> Non
             done = _registered_jobs(cfg.reports_dir, rid)
             if info is not None and all((r.box, r.job_id) in done for r in group):
                 lines.append(f'report "{title}": {info.get("summary")}')
-                lines.append(cfg.report_url_base + rid)
+                lines.append(report_url(cfg.report_url_base, rid))
             else:
                 lines.append(f'report "{title}" was not written: {reply or "(no reply)"}')
         lines.append(f"last reply line: {reply or '(none)'}")

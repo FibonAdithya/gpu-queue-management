@@ -1043,3 +1043,22 @@ def test_wait_prints_no_section_when_session_ended(tmp_path):
     _mark(reg, ("j1",))
     rc, out, err = run_wait(cfg, clock, alive)
     assert rc == 3 and "is due" not in out
+
+
+def test_wait_prints_no_section_without_a_startable_record(tmp_path):
+    # catches: printing the section for a due report whose only unregistered record is box_gone
+    # (nothing would resume it, and the registered job needs no new report)
+    from gpuqueue.remote.reports import write_registration
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("jA", "done", exit_code=0)]],
+                                        ids=("jA", "jB"))
+    _mark(reg, ("jA", "jB"))
+    b = reg.get("b1", "jB", S1)
+    b.status = "box_gone"
+    reg.put(b)
+    write_registration(cfg.reports_dir, {"version": 1, "report_id": RID,
+                                         "jobs": [{"box": "b1", "job_id": "jA"}]})
+    rc, out, err = run_wait(cfg, clock, alive, ids=("jA",))
+    assert rc == 0 and "job jA" in out and "is due" not in out
+    assert reg.get("b1", "jA", S1).status == "delivered_live"
+    d = [d for d in due_reports(reg.all(), cfg.reports_dir)]
+    assert [x.report_id for x in d] == [RID]  # the report is due, it just has nothing startable

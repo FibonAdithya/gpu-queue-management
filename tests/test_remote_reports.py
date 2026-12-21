@@ -2,7 +2,7 @@ import json
 
 from gpuqueue.remote.registry import Record
 from gpuqueue.remote.reports import (
-    DueReport, check_report_file, report_cwd, check_title, due_reports, load_registration, record_final, report_id, report_section,
+    DueReport, check_report_file, report_cwd, check_title, due_reports, load_registration, record_final, report_id, report_section, report_url,
     reports_of, startable)
 
 S1 = "11111111-1111-4111-8111-111111111111"
@@ -168,6 +168,22 @@ def test_report_section_content(tmp_path):
     idx = [s.index(f"{n}. ") for n in range(1, 6)]
     assert idx == sorted(idx)
     assert s.index("git commit") < s.index("report-register")
+    # catches: no size limit (a hook refuses commits over 1 MB), a hook bypass, a bare commit
+    # that takes the owner's staged changes, scratch files in the repo, stale wording
+    assert "under 1 MB" in s and "100 dpi" in s
+    assert ("uv run --no-project python -c "
+            "\"import os; print(os.path.getsize('<file>'))\"") in s
+    assert "--no-verify" in s and "# allow-large-commit" in s and "not committed" in s
+    assert 'git add <file>`, then `git commit -m "<message>" -- <file>`' in s
+    assert f"/tmp/gpuq-report/{rid}/" in s
+    assert "job results above or earlier in this session" in s
+    assert s.index("under 1 MB") < s.index("git add")
+
+
+def test_report_url_with_and_without_trailing_slash():
+    # catches: base + rid glued without a separator
+    assert report_url("http://b/r/", "abc") == "http://b/r/abc"
+    assert report_url("http://b/r", "abc") == "http://b/r/abc"
 
 
 # --- check_report_file -------------------------------------------------------------------
