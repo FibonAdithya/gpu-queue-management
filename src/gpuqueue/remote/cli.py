@@ -241,6 +241,23 @@ def _wait(a, cfg, reg, env, box_factory, now, sleep, alive) -> int:
                    if d.session_id.lower() == session.lower()
                    and any((r.box, r.job_id) in finals for r in d.records)
                    and startable(d, cfg.reports_dir)]
+            # Jobs of those reports that the tick settled while the session was open
+            # (waiting with a final row) reach the session only here. Their results go out
+            # with the section, because once the report is registered no resume covers them.
+            settled = []
+            for d in due:
+                for r in d.records:
+                    if (r.box, r.job_id) in finals:
+                        continue
+                    rec = reg.get(r.box, r.job_id, session)
+                    if rec is not None and rec.status == "waiting" and rec.final is not None:
+                        rec.status = "delivered_live"
+                        reg.put(rec)
+                        settled.append(rec)
+        if settled:
+            from .wake import _result
+            for rec in settled:  # ssh reads after the lock, so the tick is not held up
+                print(_result(box_factory, cfg, rec))
         for d in due:
             print(report_section(d))
     if gone:

@@ -1062,3 +1062,22 @@ def test_wait_prints_no_section_without_a_startable_record(tmp_path):
     assert reg.get("b1", "jA", S1).status == "delivered_live"
     d = [d for d in due_reports(reg.all(), cfg.reports_dir)]
     assert [x.report_id for x in d] == [RID]  # the report is due, it just has nothing startable
+
+
+def test_wait_due_report_prints_results_the_tick_settled(tmp_path):
+    # catches: a report made due by `wait` while a sibling job was settled by the tick
+    # (waiting + final): the open session is told to write the report without ever seeing
+    # that job's result, and the record then stays `waiting` for good once the report is
+    # registered, so its result never reaches the session at all
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j2", "done", exit_code=0)]],
+                                        ids=("j1", "j2"))
+    _mark(reg, ("j1", "j2"))
+    r = reg.get("b1", "j1", S1)
+    r.final = row("j1", "failed", exit_code=7)
+    reg.put(r)
+    rc, out, err = run_wait(cfg, clock, alive, ids=("j2",))
+    assert "is due" in out
+    assert "exit_code: 7" in out
+    assert out.index("exit_code: 7") < out.index("is due")
+    assert reg.get("b1", "j1", S1).status == "delivered_live"
+    assert reg.get("b1", "j1", S1).final["exit_code"] == 7
