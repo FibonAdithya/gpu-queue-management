@@ -114,10 +114,10 @@ def report_section(due: DueReport) -> str:
         "command: no `&&`, `;`, `|`, `cd` or subshells, and use absolute paths.",
         "",
         "1. Write one self-contained HTML file at "
-        "`<cwd>/reports/<YYYY-MM-DD>-<slug>.html`, where `<cwd>` is this session's start "
-        "directory, the date is today's and `<slug>` comes from the title. It has inline CSS, "
+        f"`{due.cwd}/reports/<YYYY-MM-DD>-<slug>.html`, where the date is today's and "
+        "`<slug>` comes from the title. It has inline CSS, "
         "figures as base64 `data:` PNGs or inline SVG, no scripts, and no external URLs in "
-        "`src`, in the `href` of a stylesheet, or in CSS `url()`.",
+        "`src`, in the `href` of a stylesheet, in CSS `url()` or in a CSS `@import`.",
         "2. Cover, in order: what we ran and why (the question and the hypothesis); the method "
         "(repo, commit, box, the gpuq command, data, and what changed from earlier runs); the "
         "results with figures and tables; a claim table "
@@ -126,7 +126,7 @@ def report_section(due: DueReport) -> str:
         "3. Make each figure with `uv run`, save it as a PNG, and Read the PNG with the Read "
         "tool to check that it renders and that its axes are scaled, before you inline it.",
         "4. If the directory is a git work tree, `git add` the report file only and `git "
-        "commit` it. never push: the directory may be on `main`. The owner pushes.",
+        "commit` it. Never push: the directory may be on `main`. The owner pushes.",
         f'5. Run `gpuq-remote report-register {rid} --path <file> --summary "<one line>"`. '
         "It checks the file and tells you what to fix. Register after the commit, so the "
         "recorded commit is the one that holds the report.",

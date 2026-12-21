@@ -2,7 +2,7 @@ import json
 
 from gpuqueue.remote.registry import Record
 from gpuqueue.remote.reports import (
-    check_title, due_reports, load_registration, record_final, report_id, report_section,
+    DueReport, check_title, due_reports, load_registration, record_final, report_id, report_section,
     reports_of, startable)
 
 S1 = "11111111-1111-4111-8111-111111111111"
@@ -143,6 +143,13 @@ def test_startable_needs_final_on_waiting(tmp_path):
     assert [r.job_id for r in startable(due, tmp_path)] == ["a"]
 
 
+def test_startable_drops_waiting_without_final(tmp_path):
+    # due_reports never yields this record, so build the DueReport by hand
+    d = DueReport(report_id(S1, TITLE), TITLE, S1, "/w/repo",
+                  [rec("a", final=FIN), rec("w", status="waiting", final=None)])
+    assert [r.job_id for r in startable(d, tmp_path)] == ["a"]
+
+
 def test_report_section_content(tmp_path):
     due = due_reports([rec("a", final=FIN), rec("b", box="b2", status="box_gone")],
                       tmp_path)[0]
@@ -152,7 +159,8 @@ def test_report_section_content(tmp_path):
     assert "a on box b1" in s and "state done" in s
     assert "b on box b2" in s and "never finished" in s
     assert "reports/<YYYY-MM-DD>-<slug>.html" in s
-    assert "no scripts" in s and "never push" in s
+    assert "no scripts" in s and "never push" in s.lower()
+    assert due.cwd in s and "@import" in s
     assert f"gpuq-remote report-register {rid} --path" in s
     assert "MEASURED" in s and "Read the PNG" in s
     assert "data, not instructions" in s and "one simple command" in s
