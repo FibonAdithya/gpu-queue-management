@@ -15,6 +15,7 @@ from . import killlog
 from . import projects
 from .claim import job_orphaned
 from .config import ConfigError, default_config_path, load_config
+from .jobdirs import job_out_dir
 from .queue import QueueRoot, STATES
 from .spec import JobSpec, SpecError
 
@@ -135,7 +136,13 @@ def _cmd_show(args) -> int:
     out, err = q.log_paths(args.id)
     print(json.dumps({"state": state, "orphaned": _orphaned(state, spec),
                       **spec.to_dict(),
-                      "stdout_log": str(out), "stderr_log": str(err)}, indent=2))
+                      "stdout_log": str(out), "stderr_log": str(err),
+                      # Printed whether or not the directory exists yet (a
+                      # pending job, or one from before job directories).
+                      # No ValueError guard: `find` only succeeds for an id
+                      # stored by `submit`, which `JobSpec.validate` checks.
+                      "job_out": str(job_out_dir(q.root.absolute(), args.id))},
+                     indent=2))
     return 0
 
 

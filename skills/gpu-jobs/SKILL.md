@@ -224,7 +224,7 @@ dropped ssh connection tells you nothing about the job, which carries on
 either way. Keep the job id. It is the only handle you have, and `gpuq
 wait` on a finished job returns at once.
 
-Results come back two ways:
+Results come back three ways:
 
 - Declared with `--artifact`, when the project's config on the box has
   `commit_artifacts`. The runner commits those files, and pushes them if
@@ -233,10 +233,24 @@ Results come back two ways:
 - The job's stdout and stderr. `gpuq show $id` prints the paths of both
   logs, and they stay on the box after the job ends. For a small result,
   print it and read the log over ssh.
+- Files the job writes under `$GPUQ_JOB_OUT`. This directory belongs to
+  the job alone and is kept after the job ends, whether it succeeded,
+  failed or timed out. `gpuq show $id` prints its path as `job_out`. Write
+  large outputs there, such as checkpoints, rather than declaring them as
+  artifacts, and copy off what you need.
 
-Nothing else survives. The job's worktree is removed when it finishes, so
-do not plan to copy files out of it, and do not look in the directories
-beside it, which belong to other agents' jobs.
+The job's worktree is removed when it finishes, so do not write results
+into it, and do not look in the directories beside it, which belong to
+other agents' jobs.
+
+`$GPUQ_CACHE_DIR` is shared by every job of the same project on the box,
+and gpuq never cleans it, so use it for downloaded data and weights that
+later jobs can reuse. Two jobs of the project can run at once, so write a
+file there under a temporary name and rename it into place when it is
+complete. That way no job reads a half-written file.
+
+Both directories stay until the box is destroyed. Nothing else survives
+the job.
 
 Do not run the work itself over ssh (`ssh $BOX 'python -m ...'`). It
 bypasses `cpu_slots`, so it slows every queued job down, and it dies with

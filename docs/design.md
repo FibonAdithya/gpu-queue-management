@@ -94,6 +94,18 @@ $QUEUE_ROOT/
   logs/       <id>.{out,err}
 ```
 
+Beside `$QUEUE_ROOT` (in the same parent directory) the runner keeps two
+more directories that it never removes:
+
+```
+out/<id>/          GPUQ_JOB_OUT: the job's kept output, whatever its outcome
+cache/<project>/   GPUQ_CACHE_DIR: shared by every job of the project
+```
+
+With the usual layout (`$GPUQ_PREFIX/queue`) they are `$GPUQ_PREFIX/out`
+and `$GPUQ_PREFIX/cache`. A project name or job id that is not a single
+path component fails the job instead of creating a directory elsewhere.
+
 No database, no daemon dependency for inspection. The entire system state is
 legible to `ls`, and a stuck job is repaired with `mv`. A queue that needs a
 running service to inspect becomes opaque exactly when something has gone
@@ -312,7 +324,7 @@ orphan sweep record that process as unledgered.
 | Wall-clock exceeded | watchdog kills, marks failed, no retry — a hung job is a bug, not a transient |
 | CUDA OOM | a configuration error, not retried — except once, when a co-tenant was convicted of overuse; the convicted holder itself is never a victim |
 | Duplicate submission | deduplicated on `dedupe_key`, returns the existing id |
-| Box destroyed | everything under `$QUEUE_ROOT` is lost; committed artifacts survive in git |
+| Box destroyed | everything under `$QUEUE_ROOT`, `out/` and `cache/` is lost; committed artifacts survive in git |
 
 ## Bootstrap
 
