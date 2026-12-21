@@ -1,6 +1,7 @@
 from gpuqueue.remote.reports import check_title, report_id
 
 S1 = "11111111-1111-4111-8111-111111111111"
+SX = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 S2 = "22222222-2222-4222-8222-222222222222"
 
 
@@ -22,3 +23,9 @@ def test_check_title():
     assert check_title("two\nlines") is not None
     assert check_title("tab\there") is not None
     assert check_title("   ") is not None
+
+
+def test_report_id_lowercases_a_session_id_with_hex_letters():
+    # catches: dropping .lower(); S1 has no letters, so it cannot show this
+    assert report_id(SX.upper(), "warmup ablation") == report_id(SX, "warmup ablation")
+    assert report_id(SX, "warmup ablation") == "34318d526358"
