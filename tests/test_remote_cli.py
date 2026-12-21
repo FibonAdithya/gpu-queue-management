@@ -986,3 +986,60 @@ def test_register_final_row_without_state(tmp_path):
     cfg, reg, cwd, f = rsetup(tmp_path, [rrec("j1", final={"exit_code": 0})])
     rc, *_ = rrun(reg_args(f), cfg)
     assert rc == 0 and load_registration(cfg.reports_dir, RID)["jobs"][0]["state"] is None
+
+
+# --- wait prints the report section ------------------------------------------------------
+
+from gpuqueue.remote.reports import report_section
+
+
+def _mark(reg, ids, title=RTITLE):
+    for i in ids:
+        r = reg.get("b1", i, S1)
+        r.report_title = title
+        reg.put(r)
+
+
+def test_wait_prints_section_when_report_due(tmp_path):
+    # catches: an open session never told to write a report that became due while it waited,
+    # or the section printed before the results it refers to
+    cfg, reg, clock, alive = wait_setup(tmp_path, [
+        [row("j1", "done", exit_code=0), row("j2", "failed", exit_code=3)]], ids=("j1", "j2"))
+    _mark(reg, ("j1", "j2"))
+    rc, out, err = run_wait(cfg, clock, alive, ids=("j1", "j2"))
+    [d] = due_reports(reg.all(), cfg.reports_dir)
+    section = report_section(d)
+    assert rc == 1 and out.count(section) == 1
+    assert out.index("job j2") < out.index(section) and out.index("job j1") < out.index(section)
+    assert [reg.get("b1", i, S1).status for i in ("j1", "j2")] == ["delivered_live"] * 2
+
+
+def test_wait_prints_no_section_while_report_pending(tmp_path):
+    # catches: printing a section for a report whose other job is still running
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j1", "done", exit_code=0)]],
+                                        ids=("j1", "j2"))
+    _mark(reg, ("j1", "j2"))
+    rc, out, err = run_wait(cfg, clock, alive, ids=("j1",))
+    assert rc == 0 and "job j1" in out and "is due" not in out
+
+
+def test_wait_prints_no_section_for_report_it_did_not_deliver(tmp_path):
+    # catches: printing every due report of the session, not only those this wait completed
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j3", "done", exit_code=0)]],
+                                        ids=("j1", "j3"))
+    _mark(reg, ("j1",))
+    r = reg.get("b1", "j1", S1)
+    r.status, r.final = "delivered_live", {"state": "done"}
+    reg.put(r)
+    assert len(due_reports(reg.all(), cfg.reports_dir)) == 1
+    rc, out, err = run_wait(cfg, clock, alive, ids=("j3",))
+    assert rc == 0 and "job j3" in out and "is due" not in out
+
+
+def test_wait_prints_no_section_when_session_ended(tmp_path):
+    # catches: printing the section on the path that leaves the jobs for the wake timer
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j1", "done", exit_code=0)]],
+                                        alive=False)
+    _mark(reg, ("j1",))
+    rc, out, err = run_wait(cfg, clock, alive)
+    assert rc == 3 and "is due" not in out

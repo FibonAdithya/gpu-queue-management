@@ -19,8 +19,8 @@ from .notify import notify_owner
 from .owner import is_owner_repo
 from .registry import Record, Registry
 from .reports import (
-    SUMMARY_MAX, check_report_file, check_title, load_registration, record_final, report_cwd, reports_of,
-    write_registration)
+    SUMMARY_MAX, check_report_file, check_title, due_reports, load_registration, record_final,
+    report_cwd, report_section, reports_of, startable, write_registration)
 from .result import is_final, result_text
 from .ssh import Box, SshFailed
 
@@ -228,7 +228,7 @@ def _wait(a, cfg, reg, env, box_factory, now, sleep, alive) -> int:
             print(result_text(boxes[k[0]], k[1], finals[k], cfg.log_tail_lines,
                               cfg.log_tail_bytes))
     if session and finals:
-        with reg.lock():
+        with reg.lock():  # not re-entrant: nothing below may take it again
             for (box, j) in finals:
                 rec = reg.get(box, j, session)
                 if rec is not None and rec.status == "waiting":
@@ -236,6 +236,13 @@ def _wait(a, cfg, reg, env, box_factory, now, sleep, alive) -> int:
                     if rec.final is None:  # a final the tick wrote stays
                         rec.final = finals[(box, j)]
                     reg.put(rec)
+            # reports of this session that this wait completed: the open session writes them
+            due = [d for d in due_reports(reg.all(), cfg.reports_dir)
+                   if d.session_id.lower() == session.lower()
+                   and any((r.box, r.job_id) in finals for r in d.records)
+                   and startable(d, cfg.reports_dir)]
+        for d in due:
+            print(report_section(d))
     if gone:
         return 3
     return 1 if any(f.get("state") != "done" for f in finals.values()) else 0

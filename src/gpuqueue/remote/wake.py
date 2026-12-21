@@ -16,6 +16,8 @@ from pathlib import Path
 from . import liveness
 from .config import WakeConfig
 from .registry import Record, Registry
+from .reports import (DueReport, _registered_jobs, due_reports, load_registration,
+                      report_section, reports_of, startable)
 from .result import is_final, poll_states, result_text
 
 MISSING_CONFIRM_S = 120
@@ -131,8 +133,10 @@ def _key(rec: Record) -> str:
     return f"{rec.box}/{rec.job_id}"
 
 
-def wake_prompt(records: list[Record], texts: dict[str, str]) -> str:
-    """The prompt for a headless resume. `texts` maps "<box>/<job_id>" to result_text."""
+def wake_prompt(records: list[Record], texts: dict[str, str],
+                due: list[DueReport] = ()) -> str:
+    """The prompt for a headless resume. `texts` maps "<box>/<job_id>" to result_text.
+    The section of each due report comes after the job results, which it refers to."""
     parts = [
         "This is an automatic resume by the gpuq wake timer (`gpuq-remote wake-tick`), not a "
         "message from the owner. GPU jobs that this session submitted with `gpuq-remote "
@@ -157,6 +161,8 @@ def wake_prompt(records: list[Record], texts: dict[str, str]) -> str:
         state = (rec.final or {}).get("state")
         parts += ["", f"--- result of job {rec.job_id} on box {rec.box} (state {state}) ---",
                   texts.get(_key(rec), f"job {rec.job_id}: no result text\n").rstrip("\n")]
+    for d in due:
+        parts += ["", report_section(d).rstrip("\n")]
     return "\n".join(parts) + "\n"
 
 
@@ -354,7 +360,20 @@ def _start_resumes(reg: Registry, cfg: WakeConfig, now: float, box_factory, runn
                    session_alive, notifier) -> None:
     all_recs = reg.all()
     busy = {r.session_id.lower() for r in all_recs if r.status == "resuming"}
-    ready = _by_session([r for r in all_recs if r.status == "waiting" and r.final is not None])
+    # A session's batch: its finished jobs without --report, plus the startable jobs of its
+    # due reports. The finished jobs of a report that is not due yet wait for the rest of
+    # the sweep, so a sweep costs one resume, not one per tick on which some job ended.
+    ready = _by_session([r for r in all_recs if r.status == "waiting" and r.final is not None
+                         and r.report_title is None])
+    reports: dict[str, list[DueReport]] = {}
+    for d in due_reports(all_recs, cfg.reports_dir):
+        start = startable(d, cfg.reports_dir)
+        if not start:  # e.g. resumed once already: a report not written is not retried
+            continue
+        sid = d.session_id.lower()
+        ready.setdefault(sid, []).extend(start)
+        reports.setdefault(sid, []).append(d)
+    ready = dict(sorted(ready.items()))
     caps = _load_caps(cfg, now)
     held = 0
     for sid, recs in ready.items():
@@ -368,16 +387,18 @@ def _start_resumes(reg: Registry, cfg: WakeConfig, now: float, box_factory, runn
         if session_alive(sid):  # checked again right before the start, under the tick lock
             continue
         # resuming first, so a resumed session that runs gpuq-remote finds itself headless
-        for r in recs:
-            _set(reg, r, "waiting", status="resuming", resume=None)
+        for r in recs:  # delivered_live records of a due report move too
+            _set(reg, r, r.status, status="resuming", resume=None)
         recs = [r for r in (reg.get(x.box, x.job_id, x.session_id) for x in recs)
                 if r is not None and r.status == "resuming"]
         if not recs:
             continue
+        moved = set(reports_of(recs))
+        due = [d for d in reports.get(sid, []) if d.report_id in moved]
         caps["started"] += 1
         _save_caps(cfg, caps)
         try:
-            handle = runner.start(resume_argv(cfg, sid), recs[0].cwd, wake_prompt(recs, texts))
+            handle = runner.start(resume_argv(cfg, sid), recs[0].cwd, wake_prompt(recs, texts, due))
         except Exception as e:  # missing cwd, claude not found, ...
             why = f"could not start the resume: {type(e).__name__}: {e}"
             _err(f"session {sid}: {why}")
@@ -425,6 +446,15 @@ def _notify_resumes(reg: Registry, cfg: WakeConfig, now: float, notifier) -> Non
             lines.append(f"- job {r.job_id} on {r.box}: {(r.final or {}).get('state')}, "
                          f"{r.status}, exit {r.resume_exit}")
         reply = _last_line((recs[0].resume or {}).get("reply"))
+        for rid, group in reports_of(recs).items():
+            title = group[0].report_title
+            info = load_registration(cfg.reports_dir, rid)
+            done = _registered_jobs(cfg.reports_dir, rid)
+            if info is not None and all((r.box, r.job_id) in done for r in group):
+                lines.append(f'report "{title}": {info.get("summary")}')
+                lines.append(cfg.report_url_base + rid)
+            else:
+                lines.append(f'report "{title}" was not written: {reply or "(no reply)"}')
         lines.append(f"last reply line: {reply or '(none)'}")
         lines.append(f"read it with: cd {recs[0].cwd} && claude --resume {sid}")
         if not _send(notifier, "gpuq-wake", "\n".join(lines)):
