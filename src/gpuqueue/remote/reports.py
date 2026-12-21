@@ -4,12 +4,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 from .registry import Record
 
 TITLE_MAX = 80
+REPORT_MAX_BYTES = 20 * 1024 * 1024
+SUMMARY_MAX = 300
+
+_URL = r"""\s*["']?\s*(?:https?:|//)"""
+_BAD_URLS = [
+    (re.compile(r"\bsrc\s*=" + _URL, re.I), "an external URL in a src attribute"),
+    (re.compile(r"<link\b[^>]*?\bhref\s*=" + _URL, re.I), "an external URL in a link href"),
+    (re.compile(r"\burl\(" + _URL, re.I), "an external URL in a CSS url()"),
+    (re.compile(r"@import\b\s*(?:url\(\s*)?[\"']?\s*(?:https?:|//)", re.I),
+     "an external URL in a CSS @import"),
+]
 
 
 def report_id(session_id: str, title: str) -> str:
@@ -132,3 +146,56 @@ def report_section(due: DueReport) -> str:
         "recorded commit is the one that holds the report.",
     ]
     return "\n".join(lines) + "\n"
+
+
+def check_report_file(path: Path, cwd: Path) -> str | None:
+    """None when the report file may be registered, otherwise the reason. Checks run in
+    order: regular file, under cwd (after resolving symlinks), size, UTF-8, content."""
+    try:
+        real = Path(path).resolve()
+        base = Path(cwd).resolve()
+        if not real.is_file():
+            return f"{path} is not a regular file"
+        if not real.is_relative_to(base):
+            return f"{path} is outside the session directory {base}"
+        size = real.stat().st_size
+        if size < 1:
+            return f"{path} is empty"
+        if size > REPORT_MAX_BYTES:
+            return f"{path} is larger than 20 MiB"
+        data = real.read_bytes()
+    except OSError as e:
+        return f"cannot read {path}: {e}"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return f"{path} is not valid UTF-8"
+    low = text.lower()
+    if "<html" not in low:
+        return f"{path} has no <html tag"
+    if "<script" in low:
+        return f"{path} has a <script tag: the report must not run scripts"
+    for rx, what in _BAD_URLS:
+        if rx.search(text):
+            return f"{path} has {what}: inline it as a data: URL or inline SVG"
+    return None
+
+
+def write_registration(reports_dir: Path, reg: dict) -> None:
+    """Atomically write the registration for reg["report_id"]."""
+    reports_dir = Path(reports_dir)
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    path = reports_dir / f"{reg['report_id']}.json"
+    fd, tmp = tempfile.mkstemp(dir=reports_dir, prefix=".reg-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(reg, f, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise

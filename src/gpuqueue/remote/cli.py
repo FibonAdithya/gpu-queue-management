@@ -4,7 +4,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -16,7 +18,9 @@ from . import liveness
 from .notify import notify_owner
 from .owner import is_owner_repo
 from .registry import Record, Registry
-from .reports import check_title
+from .reports import (
+    SUMMARY_MAX, check_report_file, check_title, load_registration, record_final, reports_of,
+    write_registration)
 from .result import is_final, result_text
 from .ssh import Box, SshFailed
 
@@ -276,6 +280,65 @@ def _add_project(a, cfg, reg, env, box_factory, notifier) -> int:
     return r.returncode
 
 
+def _report_register(a, cfg, reg, env, notifier, now, cwd) -> int:
+    if not re.fullmatch(r"[0-9a-f]{12}", a.report_id):
+        _err("report id must be 12 lowercase hex digits")
+        return 2
+    session = env.get("CLAUDE_CODE_SESSION_ID")
+    if not session:
+        _err("CLAUDE_CODE_SESSION_ID is not set, so the report's session is unknown")
+        return 2
+    recs = reports_of(reg.by_session(session)).get(a.report_id)
+    if not recs:
+        _err(f"this session has no report {a.report_id}")
+        return 2
+    summary = a.summary.strip()
+    if not summary or len(summary) > SUMMARY_MAX:
+        _err(f"summary must be 1 to {SUMMARY_MAX} characters")
+        return 2
+    rcwd = recs[0].cwd
+    path = Path(a.path)
+    if not path.is_absolute():
+        path = Path(cwd if cwd is not None else os.getcwd()) / path
+    bad = check_report_file(path, Path(rcwd))
+    if bad:
+        _err(bad)
+        return 2
+    jobs = []
+    for r in sorted(recs, key=lambda r: (r.box, r.job_id)):
+        if record_final(r):
+            fin = r.final or {}
+            commit = fin.get("commit")
+            jobs.append({"box": r.box, "job_id": r.job_id,
+                         "state": fin["state"] if r.final is not None else "box_gone",
+                         "commit": commit if isinstance(commit, str) else None})
+    try:
+        g = subprocess.run(["git", "-C", rcwd, "rev-parse", "HEAD"],
+                           capture_output=True, text=True)
+        commit = g.stdout.strip() if g.returncode == 0 else None
+    except OSError:
+        commit = None
+    t = now()
+    old = load_registration(cfg.reports_dir, a.report_id)
+    created = old.get("created_at") if old else None
+    entry = {"version": 1, "report_id": a.report_id, "title": recs[0].report_title,
+             "summary": summary, "path": str(path.resolve()), "cwd": rcwd,
+             "session_id": session.lower(), "jobs": jobs, "report_commit": commit,
+             "created_at": created if isinstance(created, (int, float)) else t,
+             "updated_at": t}
+    write_registration(cfg.reports_dir, entry)
+    url = cfg.report_url_base + a.report_id
+    print(cfg.reports_dir / f"{a.report_id}.json")
+    print(url)
+    if headless_boxes(reg, session) is None:
+        notify = notifier or (lambda name, msg: notify_owner(cfg, name, msg))
+        lines = [f'report "{entry["title"]}": {summary}', url]
+        lines += [f"{j['box']} {j['job_id']}: {j['state']}" for j in jobs]
+        if not notify("gpuq-report", "\n".join(lines)):
+            _err("could not notify the owner; the report is registered")
+    return 0
+
+
 _USAGE = "usage: gpuq-remote submit BOX [--prefix PREFIX] [--report TITLE] -- <arguments for gpuq submit>"
 
 
@@ -335,6 +398,10 @@ def main(argv=None, *, env=os.environ, cfg: WakeConfig | None = None, box_factor
     ap.add_argument("--venv")
     ap.add_argument("--commit-artifacts", action="store_true")
     ap.add_argument("--prefix")
+    rr = sub.add_parser("report-register", help="register a finished report file for the board")
+    rr.add_argument("report_id")
+    rr.add_argument("--path", required=True)
+    rr.add_argument("--summary", required=True)
     try:
         argv = list(sys.argv[1:] if argv is None else argv)
         if argv[:1] == ["submit"]:
@@ -354,6 +421,8 @@ def main(argv=None, *, env=os.environ, cfg: WakeConfig | None = None, box_factor
                            cwd if cwd is not None else os.getcwd())
         if a.cmd == "add-project":
             return _add_project(a, cfg, reg, env, box_factory, notifier)
+        if a.cmd == "report-register":
+            return _report_register(a, cfg, reg, env, notifier, now, cwd)
         if a.cmd == "wake-tick":
             from .wake import ClaudeRunner, tick
             notify = notifier or (lambda name, msg: notify_owner(cfg, name, msg))

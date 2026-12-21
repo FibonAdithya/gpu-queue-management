@@ -2,7 +2,7 @@ import json
 
 from gpuqueue.remote.registry import Record
 from gpuqueue.remote.reports import (
-    DueReport, check_title, due_reports, load_registration, record_final, report_id, report_section,
+    DueReport, check_report_file, check_title, due_reports, load_registration, record_final, report_id, report_section,
     reports_of, startable)
 
 S1 = "11111111-1111-4111-8111-111111111111"
@@ -168,3 +168,89 @@ def test_report_section_content(tmp_path):
     idx = [s.index(f"{n}. ") for n in range(1, 6)]
     assert idx == sorted(idx)
     assert s.index("git commit") < s.index("report-register")
+
+
+# --- check_report_file -------------------------------------------------------------------
+
+import pytest
+
+MiB20 = 20 * 1024 * 1024
+
+
+def _f(tmp_path, text, name="r.html"):
+    p = tmp_path / name
+    p.write_bytes(text if isinstance(text, bytes) else text.encode())
+    return p
+
+
+def test_check_file_ok(tmp_path):
+    p = _f(tmp_path, '<HTML><img src="data:image/png;base64,AA"><style>a{background:url(data:x)}</style>')
+    assert check_report_file(p, tmp_path) is None
+
+
+def test_check_file_missing_or_dir(tmp_path):
+    # catches: crashing on a path that is not a regular file
+    assert check_report_file(tmp_path / "nope.html", tmp_path)
+    assert check_report_file(tmp_path, tmp_path)
+
+
+def test_check_file_outside_cwd(tmp_path):
+    # catches: a missing cwd check; prefix-string comparison ("/a/b" vs "/a/bc")
+    (tmp_path / "w").mkdir()
+    (tmp_path / "wx").mkdir()
+    p = _f(tmp_path / "wx", "<html>", "r.html")
+    assert "outside" in check_report_file(p, tmp_path / "w")
+
+
+def test_check_file_symlink_escape(tmp_path):
+    # catches: comparing unresolved paths
+    (tmp_path / "w").mkdir()
+    real = _f(tmp_path, "<html>", "real.html")
+    (tmp_path / "w" / "l.html").symlink_to(real)
+    assert "outside" in check_report_file(tmp_path / "w" / "l.html", tmp_path / "w")
+
+
+def test_check_file_size_bounds(tmp_path):
+    # catches: off-by-one on either bound
+    assert check_report_file(_f(tmp_path, ""), tmp_path)
+    ok = _f(tmp_path, "<html>" + " " * (MiB20 - 6), "ok.html")
+    assert ok.stat().st_size == MiB20
+    assert check_report_file(ok, tmp_path) is None
+    big = tmp_path / "big.html"
+    big.write_text("<html>")
+    with open(big, "r+b") as fh:
+        fh.truncate(MiB20 + 1)
+    assert "20 MiB" in check_report_file(big, tmp_path)
+
+
+def test_check_file_not_utf8_and_no_html(tmp_path):
+    assert "UTF-8" in check_report_file(_f(tmp_path, b"<html>\xff\xfe"), tmp_path)
+    assert "<html" in check_report_file(_f(tmp_path, "just text"), tmp_path)
+
+
+@pytest.mark.parametrize("body,needle", [
+    ("<SCRIPT>1</SCRIPT>", "script"),
+    ("<script src=data:x>", "script"),
+    ('<img src="http://x/a.png">', "src"),
+    ("<img src = 'HTTPS://x'>", "src"),
+    ("<img src=http://x>", "src"),
+    ('<img src="//x.org/a.png">', "src"),
+    ('<img src="  //x.org/a.png">', "src"),
+    ('<link rel="stylesheet" href="https://x/a.css">', "href"),
+    ("<link rel=stylesheet\nhref = //x/a.css>", "href"),
+    ("<style>a{background:url(http://x)}</style>", "url"),
+    ('<style>a{background:URL( "//x" )}</style>', "url"),
+    ("<style>@import 'http://x/a.css';</style>", "import"),
+    ('<style>@IMPORT url("//x/a.css");</style>', "url"),
+    ("<style>@import //x/a.css;</style>", "import"),
+])
+def test_check_file_refusals(tmp_path, body, needle):
+    # catches: dropping any one of the URL/script patterns or its case/space/quote handling
+    msg = check_report_file(_f(tmp_path, "<html>" + body), tmp_path)
+    assert msg and needle in msg.lower()
+
+
+def test_check_file_allows_local_link_and_text_with_http(tmp_path):
+    # catches: refusing every href/http mention
+    p = _f(tmp_path, '<html><a href="https://x.org">see</a> http://y <link rel=icon href="data:,">')
+    assert check_report_file(p, tmp_path) is None

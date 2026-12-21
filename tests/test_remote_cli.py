@@ -701,3 +701,241 @@ def test_old_record_without_report_title_loads(tmp_path):
     del d["report_title"]
     p.write_text(json.dumps(d))
     assert reg.get("boxA", "j1", S1).report_title is None
+
+
+# --- report-register -----------------------------------------------------------------------
+
+import os
+import pytest
+from gpuqueue.remote.reports import report_id, load_registration, due_reports
+
+RTITLE = "lr sweep"
+RID = report_id(S1, RTITLE)
+
+
+def rrec(job, box="b1", sid=S1, status="delivered_live", final=None, cwd=None, title=RTITLE):
+    return Record(job_id=job, box=box, prefix="/p", session_id=sid, claude_pid=1, cwd=cwd,
+                  submitted_at=1.0, status=status, final=final, report_title=title)
+
+
+def rsetup(tmp_path, recs=None, html="<html>ok</html>"):
+    cfg, reg = setup(tmp_path)
+    cwd = tmp_path / "work"
+    (cwd / "reports").mkdir(parents=True)
+    f = cwd / "reports" / "x.html"
+    f.write_text(html)
+    for r in recs if recs is not None else [rrec("j1", final={"state": "done", "commit": "abc"})]:
+        r.cwd = str(cwd)
+        reg.put(r)
+    return cfg, reg, cwd, f
+
+
+def rrun(argv, cfg, env=ENV, notifier=None, cwd=None, t=1000.0):
+    out, err, calls = io.StringIO(), io.StringIO(), []
+
+    def n(name, msg):
+        calls.append((name, msg))
+        return True
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = main(argv, env=env, cfg=cfg, box_factory=FakeBox, notifier=notifier or n,
+                  now=lambda: t, cwd=cwd)
+    return rc, out.getvalue(), err.getvalue(), calls
+
+
+def reg_args(f, summary="it worked", rid=RID):
+    return ["report-register", rid, "--path", str(f), "--summary", summary]
+
+
+def reg_file(cfg, rid=RID):
+    return cfg.reports_dir / f"{rid}.json"
+
+
+def test_register_unknown_report_id(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rc, _, err, calls = rrun(reg_args(f, rid="0" * 12), cfg)
+    assert rc == 2 and "report" in err and not reg_file(cfg, "0" * 12).exists() and not calls
+
+
+@pytest.mark.parametrize("rid", ["../x", "A" * 12, "abc", "0" * 13, "/etc/passwd", ""])
+def test_register_bad_id_shape_refused_before_any_io(tmp_path, rid):
+    # catches: an id with path parts reaching reports_dir / f"{rid}.json"
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rc, _, err, _ = rrun(reg_args(f, rid=rid), cfg)
+    assert rc == 2 and "report id" in err
+    assert not cfg.reports_dir.exists() or not list(cfg.reports_dir.rglob("*"))
+    assert not (tmp_path / "x.json").exists()
+
+
+def test_register_without_session_env(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rc, _, err, _ = rrun(reg_args(f), cfg, env={})
+    assert rc == 2 and not reg_file(cfg).exists()
+
+
+def test_register_other_sessions_report(tmp_path):
+    # catches: looking the id up among all sessions' records
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rc, _, err, _ = rrun(reg_args(f), cfg, env={"CLAUDE_CODE_SESSION_ID": S2})
+    assert rc == 2 and not reg_file(cfg).exists()
+
+
+def test_register_file_outside_cwd(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    g = tmp_path / "elsewhere.html"
+    g.write_text("<html>")
+    rc, _, err, _ = rrun(reg_args(g), cfg)
+    assert rc == 2 and "outside" in err and not reg_file(cfg).exists()
+
+
+def test_register_symlink_escaping_cwd(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    g = tmp_path / "elsewhere.html"
+    g.write_text("<html>")
+    (cwd / "reports" / "l.html").symlink_to(g)
+    rc, _, err, _ = rrun(reg_args(cwd / "reports" / "l.html"), cfg)
+    assert rc == 2 and not reg_file(cfg).exists()
+
+
+@pytest.mark.parametrize("html", [
+    "", "plain", "<html><script>x</script>", '<html><img src="http://x">',
+    '<html><link href="//x" rel=stylesheet>', "<html><style>@import 'http://x';</style>"])
+def test_register_bad_file_refused(tmp_path, html):
+    cfg, reg, cwd, f = rsetup(tmp_path, html=html)
+    rc, _, err, calls = rrun(reg_args(f), cfg)
+    assert rc == 2 and err.startswith("gpuq-remote: ") and not reg_file(cfg).exists()
+    assert not calls
+
+
+def test_register_over_20_mib(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    with open(f, "r+b") as fh:
+        fh.truncate(20 * 1024 * 1024 + 1)
+    rc, _, err, _ = rrun(reg_args(f), cfg)
+    assert rc == 2 and not reg_file(cfg).exists()
+
+
+def test_register_exactly_20_mib_allowed(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path, html="<html>" + " " * (20 * 1024 * 1024 - 6))
+    assert f.stat().st_size == 20 * 1024 * 1024
+    rc, *_ = rrun(reg_args(f), cfg)
+    assert rc == 0 and reg_file(cfg).exists()
+
+
+def test_register_not_utf8(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    f.write_bytes(b"<html>\xff")
+    rc, *_ = rrun(reg_args(f), cfg)
+    assert rc == 2 and not reg_file(cfg).exists()
+
+
+@pytest.mark.parametrize("summary", ["", "   ", "x" * 301])
+def test_register_summary_empty_or_301_chars(tmp_path, summary):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rc, _, err, _ = rrun(reg_args(f, summary=summary), cfg)
+    assert rc == 2 and "summary" in err and not reg_file(cfg).exists()
+
+
+def test_register_summary_300_chars_ok(tmp_path):
+    # catches: off-by-one on the summary bound
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rc, *_ = rrun(reg_args(f, summary="x" * 300), cfg)
+    assert rc == 0
+
+
+def test_register_data_uri_img_allowed(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path, html='<html><img src="data:image/png;base64,AAAA">')
+    rc, *_ = rrun(reg_args(f), cfg)
+    assert rc == 0
+
+
+def test_register_relative_path(tmp_path):
+    # catches: resolving a relative --path against the record cwd or the real process cwd
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rc, *_ = rrun(["report-register", RID, "--path", "reports/x.html", "--summary", "s"], cfg,
+                  cwd=str(cwd))
+    assert rc == 0
+    assert load_registration(cfg.reports_dir, RID)["path"] == str(f)
+
+
+def _git_repo(d):
+    g = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(d)]
+    subprocess.run(g + ["init", "-q"], check=True)
+    subprocess.run(g + ["commit", "-q", "--allow-empty", "-m", "m"], check=True)
+    return subprocess.run(g + ["rev-parse", "HEAD"], capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+def test_register_writes_file(tmp_path):
+    # catches: wrong keys; non-final job included; unsorted jobs; commit not str -> None;
+    # report_commit from the wrong dir; box_gone state
+    recs = [rrec("j2", box="b2", final={"state": "failed", "commit": 7}),
+            rrec("j1", box="b2", final={"state": "done", "commit": "abc"}),
+            rrec("j9", box="b1", status="box_gone"),
+            rrec("j5", box="b1", status="waiting")]
+    cfg, reg, cwd, f = rsetup(tmp_path, recs)
+    head = _git_repo(cwd)
+    rc, out, err, _ = rrun(reg_args(f, summary="sum"), cfg, t=1234.5)
+    assert rc == 0, err
+    d = json.loads(reg_file(cfg).read_text())
+    assert d == {
+        "version": 1, "report_id": RID, "title": RTITLE, "summary": "sum", "path": str(f),
+        "cwd": str(cwd), "session_id": S1,
+        "jobs": [{"box": "b1", "job_id": "j9", "state": "box_gone", "commit": None},
+                 {"box": "b2", "job_id": "j1", "state": "done", "commit": "abc"},
+                 {"box": "b2", "job_id": "j2", "state": "failed", "commit": None}],
+        "report_commit": head, "created_at": 1234.5, "updated_at": 1234.5}
+    assert str(reg_file(cfg)) in out and cfg.report_url_base + RID in out
+    assert not list(cfg.reports_dir.glob(".*"))
+
+
+def test_register_commit_none_in_plain_dir(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rc, *_ = rrun(reg_args(f), cfg)
+    assert rc == 0 and load_registration(cfg.reports_dir, RID)["report_commit"] is None
+
+
+def test_register_again_keeps_created_at(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rrun(reg_args(f, summary="one"), cfg, t=10.0)
+    rc, *_ = rrun(reg_args(f, summary="two"), cfg, t=20.0)
+    d = load_registration(cfg.reports_dir, RID)
+    assert rc == 0 and (d["summary"], d["created_at"], d["updated_at"]) == ("two", 10.0, 20.0)
+
+
+def test_register_early_then_last_job_due_again(tmp_path):
+    # catches: listing a running job in jobs (the report would never be due again)
+    recs = [rrec("a", final={"state": "done"}), rrec("b", status="waiting")]
+    cfg, reg, cwd, f = rsetup(tmp_path, recs)
+    rc, *_ = rrun(reg_args(f), cfg)
+    assert rc == 0
+    assert due_reports(reg.all(), cfg.reports_dir) == []
+    b = reg.get("b1", "b", S1)
+    b.final = {"state": "done"}
+    reg.put(b)
+    assert [d.report_id for d in due_reports(reg.all(), cfg.reports_dir)] == [RID]
+
+
+def test_register_open_session_notifies_once(tmp_path):
+    # catches: no notification, or one per job
+    recs = [rrec("j1", final={"state": "done"}), rrec("j2", final={"state": "failed"})]
+    cfg, reg, cwd, f = rsetup(tmp_path, recs)
+    rc, _, _, calls = rrun(reg_args(f, summary="the sum"), cfg)
+    assert rc == 0 and len(calls) == 1
+    name, msg = calls[0]
+    assert name == "gpuq-report"
+    assert f'report "{RTITLE}": the sum' in msg and cfg.report_url_base + RID in msg
+    assert "j1" in msg and "done" in msg and "j2" in msg and "failed" in msg
+
+
+def test_register_headless_does_not_notify(tmp_path):
+    # catches: notifying from a headless resume
+    recs = [rrec("j1", final={"state": "done"}), rrec("j2", status="resuming", final={"state": "done"})]
+    cfg, reg, cwd, f = rsetup(tmp_path, recs)
+    rc, _, _, calls = rrun(reg_args(f), cfg)
+    assert rc == 0 and calls == [] and reg_file(cfg).exists()
+
+
+def test_register_notify_failure_still_zero(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rc, _, err, _ = rrun(reg_args(f), cfg, notifier=lambda n, m: False)
+    assert rc == 0 and "could not notify" in err and reg_file(cfg).exists()
