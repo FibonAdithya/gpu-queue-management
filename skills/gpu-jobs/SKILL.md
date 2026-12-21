@@ -170,11 +170,15 @@ A later job under the same title makes the report due again.
 A closed session is woken only when every job of the report has ended, and
 a job whose box is gone counts as ended. A job without `--report` still wakes
 the session as before. In an open session, `gpuq-remote wait` prints a report
-section once the report is due.
+section once the report is due. An open session hears that its report is due
+only through `gpuq-remote wait` on the report's jobs. If the session does not
+wait on them, a headless resume writes the report after the session ends, and
+that resume counts against the daily cap.
 
 When a report section arrives, follow it. We write one self-contained HTML
 file, commit that file only, and never push, because the directory may be on
-`main`. Then we run
+`main`. The report must stay under 1 MB, because a larger file cannot be
+committed, so we save figures as PNGs at about 100 dpi or as SVG. Then we run
 
     gpuq-remote report-register <id> --path <file> --summary "<one line>"
 
