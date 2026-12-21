@@ -483,3 +483,34 @@ def test_project_add_oserror_from_clone_exits_4(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(projects, "ensure_checkout", nogit)
     assert main(["project", "add", "b", "--remote", "u", "--config", str(cfg)]) == 4
     assert "git" in capsys.readouterr().err
+
+
+def test_show_prints_job_out(root, capsys):
+    main(["submit", "--project", "p", "--commit", "abc", "--branch", "main", "--id", "j1", "--", "true"])
+    capsys.readouterr()
+    assert main(["show", "j1"]) == 0
+    assert json.loads(capsys.readouterr().out)["job_out"] == str(root.parent / "out" / "j1")
+
+def test_show_prints_job_out_for_a_pending_job(root, capsys):
+    main(["submit", "--project", "p", "--commit", "abc", "--branch", "main", "--id", "j2", "--", "true"])
+    capsys.readouterr()
+    assert main(["show", "j2"]) == 0
+    d = json.loads(capsys.readouterr().out)
+    assert d["state"] == "pending" and d["job_out"].endswith("/out/j2")
+    assert not (root.parent / "out" / "j2").exists()
+
+def test_show_job_out_is_absolute_for_a_relative_queue_root(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("QUEUE_ROOT", "queue")
+    main(["submit", "--project", "p", "--commit", "abc", "--branch", "main", "--id", "j3", "--", "true"])
+    capsys.readouterr()
+    assert main(["show", "j3"]) == 0
+    assert json.loads(capsys.readouterr().out)["job_out"] == str(tmp_path / "out" / "j3")
+
+def test_show_job_out_uses_the_stored_id_for_an_odd_lookup(root, capsys):
+    # `find` does not validate the id it is given, so `../pending/j4` finds
+    # j4's spec. `show` must still print it, with the stored id's directory.
+    main(["submit", "--project", "p", "--commit", "abc", "--branch", "main", "--id", "j4", "--", "true"])
+    capsys.readouterr()
+    assert main(["show", "../pending/j4"]) == 0
+    assert json.loads(capsys.readouterr().out)["job_out"] == str(root.parent / "out" / "j4")
