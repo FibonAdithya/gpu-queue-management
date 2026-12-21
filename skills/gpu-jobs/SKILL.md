@@ -30,6 +30,40 @@ there is no penalty for waiting late, and no need to decide up front.
 Several datasets to process? Submit them all, then wait on them one at a time.
 The runner will already have been working through them.
 
+## Where results go
+
+This holds however you submitted, with `gpuq`, `gpuq-remote` or by hand over
+ssh. Results come back three ways:
+
+- Declared with `--artifact`, when the project's config on the box has
+  `commit_artifacts`. The runner commits those files, and pushes them if
+  the project has `push` or a results repository. You read them from git.
+  In a results repository they are at `<project>/<job-id>/<path>`.
+- The job's stdout and stderr. `gpuq show $id` (or `gpuq-remote show`)
+  prints the paths of both logs, and they stay on the box after the job
+  ends. For a small result, print it and read the log.
+- Files the job writes under `$GPUQ_JOB_OUT`. This is the job's own
+  directory, and it is kept after the job ends, whether the job succeeded,
+  failed or timed out. `gpuq show $id` prints its path as `job_out`. Write
+  large outputs there, such as checkpoints, rather than declaring them as
+  artifacts, and copy off what you need. A job that runs again under the
+  same id (a requeue after its runner died or after a co-tenant's OOM, or a
+  reused `--id`) gets the same directory with the earlier attempt's files
+  still in it, so do not assume it starts empty.
+
+The job's worktree is removed when it finishes, so do not write results
+into it, and do not look in the directories beside it, which belong to
+other agents' jobs.
+
+`$GPUQ_CACHE_DIR` is shared by every job of the same project on the box,
+and gpuq never cleans it, so use it for downloaded data and weights that
+later jobs can reuse. Two jobs of the project can run at once, so write a
+file there under a temporary name and rename it into place when it is
+complete. That way no job reads a half-written file.
+
+Both directories stay until the box is destroyed. Nothing else survives
+the job.
+
 ## Which lane
 
 - `--lane gpu` — training, anything that calls CUDA. Declare `--vram-mb` and
@@ -126,6 +160,9 @@ all jobs are done, 1 when any failed or was orphaned, 2 for an unknown id, and
     gpuq-remote show "$id"
     gpuq-remote log "$id" [--stderr] [--lines N]
 
+`gpuq-remote show` prints `job_out`, the job's kept output directory on the
+box. "Where results go" says what to write there.
+
 A job for a project the box does not know fails with "unknown project". Add
 one of the owner's own repos with
 
@@ -216,7 +253,7 @@ Then check on it without holding a connection open for the whole run:
 
     ssh $BOX ". /workspace/env.sh && gpuq wait $id --timeout 600"
     # 0 done, 1 failed, 124 still going after 600s -- run it again later
-    ssh $BOX ". /workspace/env.sh && gpuq show $id"        # spec, error, log paths
+    ssh $BOX ". /workspace/env.sh && gpuq show $id"        # spec, error, log paths, job_out
     ssh $BOX ". /workspace/env.sh && gpuq list --json"     # every job, by state
 
 Use a bounded `--timeout` and repeat, not one `gpuq wait` for hours: a
@@ -224,33 +261,8 @@ dropped ssh connection tells you nothing about the job, which carries on
 either way. Keep the job id. It is the only handle you have, and `gpuq
 wait` on a finished job returns at once.
 
-Results come back three ways:
-
-- Declared with `--artifact`, when the project's config on the box has
-  `commit_artifacts`. The runner commits those files, and pushes them if
-  the project has `push` or a results repository. You read them from git.
-  In a results repository they are at `<project>/<job-id>/<path>`.
-- The job's stdout and stderr. `gpuq show $id` prints the paths of both
-  logs, and they stay on the box after the job ends. For a small result,
-  print it and read the log over ssh.
-- Files the job writes under `$GPUQ_JOB_OUT`. This directory belongs to
-  the job alone and is kept after the job ends, whether it succeeded,
-  failed or timed out. `gpuq show $id` prints its path as `job_out`. Write
-  large outputs there, such as checkpoints, rather than declaring them as
-  artifacts, and copy off what you need.
-
-The job's worktree is removed when it finishes, so do not write results
-into it, and do not look in the directories beside it, which belong to
-other agents' jobs.
-
-`$GPUQ_CACHE_DIR` is shared by every job of the same project on the box,
-and gpuq never cleans it, so use it for downloaded data and weights that
-later jobs can reuse. Two jobs of the project can run at once, so write a
-file there under a temporary name and rename it into place when it is
-complete. That way no job reads a half-written file.
-
-Both directories stay until the box is destroyed. Nothing else survives
-the job.
+Results come back as "Where results go" describes, with `gpuq show` run over
+ssh.
 
 Do not run the work itself over ssh (`ssh $BOX 'python -m ...'`). It
 bypasses `cpu_slots`, so it slows every queued job down, and it dies with
@@ -303,8 +315,9 @@ someone can read back. A branch name alone lets the tree move under a
 queued job and produce a result nobody can reproduce.
 
 Declare what you want kept with `--artifact` (repeatable, paths relative to
-the repo root). The runner collects those and can commit them; anything
-else your job writes dies with the box.
+the repo root). The runner collects those and can commit them. Anything
+else your job writes outside `$GPUQ_JOB_OUT` and `$GPUQ_CACHE_DIR` is
+removed with its worktree when the job ends (see "Where results go").
 
 ## When something goes wrong
 
