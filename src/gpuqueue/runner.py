@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import bugfiler
 from . import git_ops
+from . import jobdirs
 from . import ledger
 from .bugreport import CallerError, signature
 from .claim import gpu_claim, ClaimBusy
@@ -840,9 +841,23 @@ class Runner:
             self._fail_running(spec, f"checkout failed: {e}")
             self._report_bug(e, "checkout", spec)
             return False
+        try:
+            job_out, cache = self._job_dirs(spec)
+        except (ValueError, OSError) as e:
+            self._exit_claim(claim_cm)
+            self._remove_worktree_at(project, workdir)
+            self._fail_running(spec, f"job directories: {e}")
+            # A name that is not one path component is the caller's mistake
+            # (a hand-edited `[project.*]` key), not a gpuq bug. A directory
+            # gpuq cannot create under its own prefix may be one.
+            if isinstance(e, OSError):
+                self._report_bug(e, "jobdirs", spec)
+            return False
         out_log, err_log = self.queue.log_paths(spec.id)
         job_env = {"GPUQ_JOB_ID": spec.id,
-                   "GPUQ_QUEUE_ROOT": str(self.queue.root)}
+                   "GPUQ_QUEUE_ROOT": str(self.queue.root),
+                   "GPUQ_JOB_OUT": str(job_out),
+                   "GPUQ_CACHE_DIR": str(cache)}
         job_env.update(self._card_pin(spec))
         try:
             running = start_job(
@@ -871,6 +886,21 @@ class Runner:
             ledger.set_usage_pid(claim_record, running.pid)
         log.info("started %s (%s lane, pid %d)", spec.id, spec.lane, running.pid)
         return True
+
+    def _job_dirs(self, spec: JobSpec) -> tuple[Path, Path]:
+        """Create the job's output directory and its project's cache.
+
+        Both paths are computed before either is created, so a project name
+        that is refused leaves no `out/<id>` behind. `exist_ok` because a
+        re-run under the same id reuses its directory, and two jobs of one
+        project both create the cache.
+        """
+        root = self.queue.root.absolute()
+        job_out = jobdirs.job_out_dir(root, spec.id)
+        cache = jobdirs.cache_dir(root, spec.project)
+        job_out.mkdir(parents=True, exist_ok=True)
+        cache.mkdir(parents=True, exist_ok=True)
+        return job_out, cache
 
     def _prepare_workdir(self, spec: JobSpec, project: ProjectConfig) -> Path:
         checkout = git_ops.ensure_checkout(project)

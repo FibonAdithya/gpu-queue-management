@@ -1749,3 +1749,62 @@ def test_pending_job_for_added_project_is_admitted_not_failed(tmp_path, monkeypa
     r.tick()
     assert [s.id for s in seen] == ["jb"]
     assert r.queue.list_state("failed") == []
+
+
+# --- job output and cache directories ---------------------------------
+def test_job_gets_job_out_and_cache_dir(env, tmp_path):
+    r, sha = env
+    submit(r, sha, "j1", ["sh", "-c",
+        'echo x > "$GPUQ_JOB_OUT/f" && test -d "$GPUQ_CACHE_DIR" && echo "$GPUQ_CACHE_DIR"'])
+    drain(r)
+    assert (r.queue.root / "done" / "j1.json").exists()
+    assert (tmp_path / "out" / "j1" / "f").read_text() == "x\n"
+    out, _ = r.queue.log_paths("j1")
+    assert out.read_text().strip() == str(tmp_path / "cache" / "p")
+
+def test_job_out_survives_a_failed_job(env, tmp_path):
+    r, sha = env
+    submit(r, sha, "j1", ["sh", "-c", 'echo x > "$GPUQ_JOB_OUT/f"; exit 3'])
+    drain(r)
+    assert (r.queue.root / "failed" / "j1.json").exists()
+    assert (tmp_path / "out" / "j1" / "f").exists()
+
+def test_job_out_exists_already_is_reused(env, tmp_path):
+    r, sha = env
+    (tmp_path / "out" / "j1").mkdir(parents=True)
+    (tmp_path / "out" / "j1" / "old").write_text("o")
+    submit(r, sha, "j1", ["sh", "-c", 'test -f "$GPUQ_JOB_OUT/old"'])
+    drain(r)
+    assert (r.queue.root / "done" / "j1.json").exists()
+
+def test_two_concurrent_jobs_share_the_cache_dir(env, tmp_path):
+    r, sha = env
+    # Each job waits (bounded) for the other's file, so the test does not
+    # depend on how long j2's checkout takes after j1 has started.
+    wait_both = ('touch "$GPUQ_CACHE_DIR/$GPUQ_JOB_ID"; i=0; '
+                 'while [ $i -lt 200 ]; do '
+                 '[ -f "$GPUQ_CACHE_DIR/j1" ] && [ -f "$GPUQ_CACHE_DIR/j2" ] && exit 0; '
+                 'sleep 0.1; i=$((i+1)); done; exit 1')
+    for j in ("j1", "j2"):
+        submit(r, sha, j, ["sh", "-c", wait_both])
+    drain(r)
+    assert (r.queue.root / "done" / "j1.json").exists()
+    assert (r.queue.root / "done" / "j2.json").exists()
+
+def test_bad_project_name_fails_the_job_without_creating_dirs(env, filed, tmp_path):
+    import dataclasses
+    r, sha = env
+    _enable(r)
+    # A hand-edited `[project.".."]` block: config.py accepts the key, and
+    # sets ProjectConfig.name to it.
+    r.cfg.projects[".."] = dataclasses.replace(r.cfg.projects["p"], name="..")
+    r.queue.submit(JobSpec.from_dict(dict(id="j1", lane="cpu", project="..", commit=sha, branch="main",
+                                          cmd=["true"], artifacts=[], timeout_s=30, vram_mb=None)))
+    drain(r)
+    failed = json.loads((r.queue.root / "failed" / "j1.json").read_text())
+    assert failed["error"].startswith("job directories:")
+    assert not (tmp_path / "cache").exists()
+    assert not (tmp_path / "out").exists()
+    assert not r.queue.work_dir("j1").exists()
+    assert filed == []   # the caller's mistake, not a gpuq bug
+
