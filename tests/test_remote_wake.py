@@ -690,3 +690,202 @@ def test_resume_argv_per_mode(tmp_path):
     assert resume_argv(c, S1) == [
         "/opt/claude", "-p", "--resume", S1, "--permission-mode", "dontAsk",
         "--allowedTools", "Read,Bash(git log:*)", "--output-format", "json"]
+
+
+# ---- run reports: hold sweeps, prompt the report, report in the resume-end message ----
+
+from gpuqueue.remote.reports import due_reports, report_id, report_section, write_registration
+
+TITLE = "lr sweep"
+RID = report_id(S1, TITLE)
+
+
+def caps_file(tmp_path):
+    return tmp_path / "state" / "caps.json"
+
+
+def write_caps(tmp_path, started):
+    caps_file(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    caps_file(tmp_path).write_text(json.dumps(
+        {"day": "1970-01-12", "started": started, "held_notified": False}))
+
+
+def register(c, jobs, summary="lr 3e-4 wins"):
+    write_registration(c.reports_dir, {
+        "version": 1, "report_id": RID, "title": TITLE, "summary": summary,
+        "path": "/x/reports/r.html", "cwd": "/x", "session_id": S1,
+        "jobs": [{"box": "a", "job_id": j, "state": "done", "commit": None} for j in jobs],
+        "report_commit": None, "created_at": NOW, "updated_at": NOW})
+
+
+def test_sweep_held_until_last_job(tmp_path):
+    # catches: resuming a session whose only finished jobs belong to a report not yet due
+    # (one resume per batch of a sweep), or counting such a session as held by the cap
+    reg = mk(tmp_path, "j1", final=done("j1"), report_title=TITLE)
+    mk(tmp_path, "j2", report_title=TITLE)
+    runner, notes = Runner(), Notes()
+    due(reg, cfg(tmp_path), NOW, runner, alive(False), notes)
+    assert runner.starts == [] and notes.calls == []
+    assert [reg.get("a", j, S1).status for j in ("j1", "j2")] == ["waiting", "waiting"]
+    assert not caps_file(tmp_path).exists()
+    due(reg, cfg(tmp_path, daily_cap=0), NOW, runner, alive(False), notes)
+    assert notes.calls == []
+
+
+def test_unmarked_final_job_still_resumes_with_pending_report(tmp_path):
+    # catches: holding a session's unmarked results because a report is pending, or putting
+    # the pending report's finished job or a report section into the prompt
+    reg = mk(tmp_path, "j0", final=done("j0"))
+    mk(tmp_path, "j1", final=done("j1"), report_title=TITLE)
+    mk(tmp_path, "j2", report_title=TITLE)
+    runner = Runner()
+    due(reg, cfg(tmp_path), NOW, runner, alive(False))
+    assert len(runner.starts) == 1
+    prompt = runner.starts[0][2]
+    assert "job j0" in prompt and "j1" not in prompt and "is due" not in prompt
+    assert reg.get("a", "j0", S1).status == "resuming"
+    assert [reg.get("a", j, S1).status for j in ("j1", "j2")] == ["waiting", "waiting"]
+
+
+def test_unregistered_due_report_not_resumed_again(tmp_path):
+    # catches: retrying a report the session did not write, on every tick (resumed and
+    # resume_failed records counted as startable)
+    reg = mk(tmp_path, "j1", status="resumed", final=done("j1"), report_title=TITLE,
+             notified=True, resumed_at=NOW - 500)
+    mk(tmp_path, "j2", status="resume_failed", final=done("j2"), report_title=TITLE,
+       notified=True, resumed_at=NOW - 500)
+    write_caps(tmp_path, 3)
+    c = cfg(tmp_path)
+    assert [d.report_id for d in due_reports(reg.all(), c.reports_dir)] == [RID]
+    runner, notes = Runner(), Notes()
+    due(reg, c, NOW, runner, alive(False), notes)
+    assert runner.starts == [] and notes.calls == []
+    assert json.loads(caps_file(tmp_path).read_text())["started"] == 3
+    assert reg.get("a", "j1", S1).status == "resumed"
+
+
+def test_due_report_without_startable_record_ignored(tmp_path):
+    # catches: resuming for a due report none of whose records can start a resume (a job that
+    # was running at an earlier resume later went box_gone)
+    reg = mk(tmp_path, "j1", status="resumed", final=done("j1"), report_title=TITLE,
+             notified=True, resumed_at=NOW - 500)
+    mk(tmp_path, "j2", status="box_gone", report_title=TITLE, notified=True)
+    write_caps(tmp_path, 3)
+    c = cfg(tmp_path)
+    assert [d.report_id for d in due_reports(reg.all(), c.reports_dir)] == [RID]
+    runner, notes = Runner(), Notes()
+    due(reg, c, NOW, runner, alive(False), notes)
+    assert runner.starts == [] and notes.calls == []
+    assert json.loads(caps_file(tmp_path).read_text())["started"] == 3
+    assert reg.get("a", "j2", S1).status == "box_gone"
+
+
+def test_due_report_in_prompt(tmp_path):
+    # catches: no report section for a due report, or the section placed before the job
+    # results it refers to ("the job results above")
+    reg = mk(tmp_path, "j0", final=done("j0"))
+    mk(tmp_path, "j1", final=done("j1"), report_title=TITLE)
+    mk(tmp_path, "j2", final=done("j2"), report_title=TITLE)
+    c = cfg(tmp_path)
+    [d] = due_reports(reg.all(), c.reports_dir)
+    section = report_section(d)
+    runner = Runner()
+    due(reg, c, NOW, runner, alive(False))
+    assert len(runner.starts) == 1
+    prompt = runner.starts[0][2]
+    assert prompt.count(section) == 1 and prompt.endswith(section)
+    for j in ("j0", "j1", "j2"):
+        assert prompt.index(f"--- result of job {j} ") < prompt.index(section)
+        assert reg.get("a", j, S1).status == "resuming"
+
+
+def test_wake_prompt_without_due_reports_unchanged(tmp_path):
+    # catches: the default `due` changing the prompt of a resume with no report
+    reg = mk(tmp_path, "j1", final=done("j1"))
+    rec = reg.get("a", "j1", S1)
+    p = wake_prompt([rec], {"a/j1": "job j1\n"})
+    assert p == wake_prompt([rec], {"a/j1": "job j1\n"}, [])
+    assert p.endswith("--- result of job j1 on box a (state done) ---\njob j1\n")
+
+
+def test_delivered_live_then_closed_session_resumed_for_report(tmp_path):
+    # catches: a report whose jobs were delivered live never written once the session ended
+    # (delivered_live records not moved to resuming, so _notify_resumes never covers them)
+    reg = mk(tmp_path, "j1", status="delivered_live", final=done("j1"), report_title=TITLE)
+    mk(tmp_path, "j2", status="delivered_live", final=done("j2"), report_title=TITLE)
+    runner = Runner()
+    due(reg, cfg(tmp_path), NOW, runner, alive(False))
+    assert len(runner.starts) == 1
+    assert f"(report_id {RID}) is due" in runner.starts[0][2]
+    for j in ("j1", "j2"):
+        r = reg.get("a", j, S1)
+        assert r.status == "resuming" and r.resume["pid"] == 101
+
+
+def test_delivered_live_report_of_open_session_not_resumed(tmp_path):
+    # catches: resuming a session that is still open for a report it can write itself
+    reg = mk(tmp_path, "j1", status="delivered_live", final=done("j1"), report_title=TITLE)
+    runner = Runner()
+    due(reg, cfg(tmp_path), NOW, runner, alive(True))
+    assert runner.starts == [] and reg.get("a", "j1", S1).status == "delivered_live"
+
+
+def _resumed(tmp_path, status="resumed", reply="wrote the report", exit_=0):
+    reg = mk(tmp_path, "j0", status=status, final=done("j0"), resumed_at=NOW,
+             resume_exit=exit_, resume={**HANDLE, "reply": reply})
+    for j in ("j1", "j2"):
+        mk(tmp_path, j, status=status, final=done(j), resumed_at=NOW, resume_exit=exit_,
+           resume={**HANDLE, "reply": reply}, report_title=TITLE)
+    return reg
+
+
+def test_resume_end_message_has_report_link(tmp_path):
+    # catches: no report lines in the resume-end message, or the unmarked job's line changed
+    reg = _resumed(tmp_path)
+    c = cfg(tmp_path)
+    register(c, ["j1", "j2"])
+    notes = Notes()
+    due(reg, c, NOW, Runner(), alive(False), notes)
+    [(name, msg)] = notes.calls
+    assert name == "gpuq-wake"
+    assert f'report "{TITLE}": lr 3e-4 wins' in msg.splitlines()
+    assert "http://127.0.0.1:8765/reports/" + RID in msg.splitlines()
+    assert "was not written" not in msg
+    assert "- job j0 on a: done, resumed, exit 0" in msg.splitlines()
+
+
+def test_resume_end_message_says_not_written(tmp_path):
+    # catches: saying "written" with no registration, or with a registration from an earlier
+    # resume that does not cover this resume's jobs; dropping the time-cap reason
+    reg = _resumed(tmp_path, status="resume_failed", exit_=1,
+                   reply="stopped after 1800 s (time cap); still plotting")
+    c = cfg(tmp_path)
+    register(c, ["j1"])
+    notes = Notes()
+    due(reg, c, NOW, Runner(), alive(False), notes)
+    [(_, msg)] = notes.calls
+    assert (f'report "{TITLE}" was not written: stopped after 1800 s (time cap); '
+            "still plotting") in msg.splitlines()
+    assert RID not in msg
+
+
+def test_resume_end_message_not_written_without_reply(tmp_path):
+    reg = _resumed(tmp_path, reply="")
+    notes = Notes()
+    due(reg, cfg(tmp_path), NOW, Runner(), alive(False), notes)
+    [(_, msg)] = notes.calls
+    assert f'report "{TITLE}" was not written: (no reply)' in msg.splitlines()
+
+
+def test_two_due_reports_of_one_session_share_one_resume(tmp_path):
+    # catches: a second due report of the session replacing the first in the prompt
+    reg = Registry(tmp_path / "state")
+    for job, title in (("j1", "report one"), ("j2", "report two")):
+        reg.put(Record(job_id=job, box="a", prefix="/w", session_id=S1, claude_pid=1,
+                       cwd="/x", submitted_at=NOW - 100, final=done(job), report_title=title))
+    runner = Runner()
+    due(reg, cfg(tmp_path), NOW, runner, alive(False))
+    assert len(runner.starts) == 1
+    prompt = runner.starts[0][2]
+    assert 'report "report one"' in prompt and 'report "report two"' in prompt
+    assert prompt.count("is due ---") == 2

@@ -456,6 +456,23 @@ def test_orphaned_counts_final_after_window(tmp_path):
     assert clock.t - 1000.0 == cfg.orphan_final_after_s  # 60 polls of 30 s, not fewer
 
 
+def test_wait_delivered_live_stores_final(tmp_path):
+    # catches: delivering live without keeping the final row (report job would look unfinished)
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j1", "done", exit_code=0)]])
+    rc, out, err = run_wait(cfg, clock, alive)
+    rec = reg.get("b1", "j1", S1)
+    assert rc == 0 and rec.status == "delivered_live"
+    assert rec.final["state"] == "done" and rec.final["exit_code"] == 0
+
+
+def test_wait_orphaned_final_stored_as_orphaned(tmp_path):
+    # catches: storing the raw orphaned row, whose state is still "running"
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j1", orphaned=True)]])
+    rc, out, err = run_wait(cfg, clock, alive)
+    rec = reg.get("b1", "j1", S1)
+    assert rec.status == "delivered_live" and rec.final["state"] == "orphaned"
+
+
 def test_session_gone_exits_without_marking(tmp_path):
     # catches: marking delivered_live without the liveness check
     cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j1", "done", exit_code=0)]],
@@ -630,3 +647,437 @@ def test_submit_returning_recorded_id_leaves_record_unchanged(tmp_path):
     assert (rc, out) == (0, "j1\n")
     assert "already recorded" in err
     assert reg.get("a", "j1", S1) == before
+
+
+TITLE = "lr sweep, \"v2\" — naïve $X"
+
+
+def test_submit_report_flag_recorded_and_not_forwarded(tmp_path):
+    # catches: forwarding --report to gpuq; not storing the title (either flag form)
+    for rep in (["--report", TITLE], [f"--report={TITLE}"]):
+        cfg, reg = setup(tmp_path)
+        rc, _, _ = run(["submit", *rep, "boxA", "--", *FWD], cfg, ENV)
+        assert rc == 0
+        assert FakeBox.made[-1].gpuq_calls == [["submit", *FWD]]
+        assert reg.get("boxA", "j1", S1).report_title == TITLE
+
+
+def test_submit_report_after_separator_is_forwarded_not_parsed(tmp_path):
+    # catches: parsing --report inside the gpuq submit arguments
+    cfg, reg = setup(tmp_path)
+    run(["submit", "boxA", "--", "--report", "x"], cfg, ENV)
+    assert FakeBox.made[0].gpuq_calls == [["submit", "--report", "x"]]
+    assert reg.get("boxA", "j1", S1).report_title is None
+
+
+def test_submit_report_without_session_refused_before_submit(tmp_path):
+    # catches: submitting and then failing to record the title
+    cfg, reg = setup(tmp_path)
+    rc, _, err = run(["submit", "--report", "t", "boxA", "--", *FWD], cfg, {})
+    assert rc == 2 and "CLAUDE_CODE_SESSION_ID" in err
+    assert FakeBox.made == []
+
+
+def test_submit_report_bad_title_refused_before_submit(tmp_path):
+    # catches: skipping check_title, or checking it after box_factory
+    for bad in ("x\ny", "", "a" * 81):
+        cfg, reg = setup(tmp_path)
+        rc, _, err = run(["submit", "--report", bad, "boxA", "--", *FWD], cfg, ENV)
+        assert rc == 2 and err.startswith("gpuq-remote:")
+        assert FakeBox.made == []
+
+
+def test_submit_without_report_leaves_title_none(tmp_path):
+    cfg, reg = setup(tmp_path)
+    run(["submit", "boxA", "--", *FWD], cfg, ENV)
+    assert reg.get("boxA", "j1", S1).report_title is None
+
+
+def test_old_record_without_report_title_loads(tmp_path):
+    cfg, reg = setup(tmp_path)
+    run(["submit", "boxA", "--", *FWD], cfg, ENV)
+    p = reg._path("boxA", "j1", S1)
+    d = json.loads(p.read_text())
+    del d["report_title"]
+    p.write_text(json.dumps(d))
+    assert reg.get("boxA", "j1", S1).report_title is None
+
+
+# --- report-register -----------------------------------------------------------------------
+
+import os
+import pytest
+from gpuqueue.remote.reports import report_id, load_registration, due_reports
+
+RTITLE = "lr sweep"
+RID = report_id(S1, RTITLE)
+
+
+def rrec(job, box="b1", sid=S1, status="delivered_live", final=None, cwd=None, title=RTITLE):
+    return Record(job_id=job, box=box, prefix="/p", session_id=sid, claude_pid=1, cwd=cwd,
+                  submitted_at=1.0, status=status, final=final, report_title=title)
+
+
+def rsetup(tmp_path, recs=None, html="<html>ok</html>"):
+    cfg, reg = setup(tmp_path)
+    cwd = tmp_path / "work"
+    (cwd / "reports").mkdir(parents=True)
+    f = cwd / "reports" / "x.html"
+    f.write_text(html)
+    for r in recs if recs is not None else [rrec("j1", final={"state": "done", "commit": "abc"})]:
+        r.cwd = str(cwd)
+        reg.put(r)
+    return cfg, reg, cwd, f
+
+
+def rrun(argv, cfg, env=ENV, notifier=None, cwd=None, t=1000.0):
+    out, err, calls = io.StringIO(), io.StringIO(), []
+
+    def n(name, msg):
+        calls.append((name, msg))
+        return True
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = main(argv, env=env, cfg=cfg, box_factory=FakeBox, notifier=notifier or n,
+                  now=lambda: t, cwd=cwd)
+    return rc, out.getvalue(), err.getvalue(), calls
+
+
+def reg_args(f, summary="it worked", rid=RID):
+    return ["report-register", rid, "--path", str(f), "--summary", summary]
+
+
+def reg_file(cfg, rid=RID):
+    return cfg.reports_dir / f"{rid}.json"
+
+
+def test_register_unknown_report_id(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rc, _, err, calls = rrun(reg_args(f, rid="0" * 12), cfg)
+    assert rc == 2 and "report" in err and not reg_file(cfg, "0" * 12).exists() and not calls
+
+
+@pytest.mark.parametrize("rid", ["../x", "A" * 12, "abc", "0" * 13, "/etc/passwd", ""])
+def test_register_bad_id_shape_refused_before_any_io(tmp_path, rid):
+    # catches: an id with path parts reaching reports_dir / f"{rid}.json"
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rc, _, err, _ = rrun(reg_args(f, rid=rid), cfg)
+    assert rc == 2 and "report id" in err
+    assert not cfg.reports_dir.exists() or not list(cfg.reports_dir.rglob("*"))
+    assert not (tmp_path / "x.json").exists()
+
+
+def test_register_without_session_env(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rc, _, err, _ = rrun(reg_args(f), cfg, env={})
+    assert rc == 2 and not reg_file(cfg).exists()
+
+
+def test_register_other_sessions_report(tmp_path):
+    # catches: looking the id up among all sessions' records
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rc, _, err, _ = rrun(reg_args(f), cfg, env={"CLAUDE_CODE_SESSION_ID": S2})
+    assert rc == 2 and not reg_file(cfg).exists()
+
+
+def test_register_file_outside_cwd(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    g = tmp_path / "elsewhere.html"
+    g.write_text("<html>")
+    rc, _, err, _ = rrun(reg_args(g), cfg)
+    assert rc == 2 and "outside" in err and not reg_file(cfg).exists()
+
+
+def test_register_symlink_escaping_cwd(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    g = tmp_path / "elsewhere.html"
+    g.write_text("<html>")
+    (cwd / "reports" / "l.html").symlink_to(g)
+    rc, _, err, _ = rrun(reg_args(cwd / "reports" / "l.html"), cfg)
+    assert rc == 2 and not reg_file(cfg).exists()
+
+
+@pytest.mark.parametrize("html", [
+    "", "plain", "<html><script>x</script>", '<html><img src="http://x">',
+    '<html><link href="//x" rel=stylesheet>', "<html><style>@import 'http://x';</style>"])
+def test_register_bad_file_refused(tmp_path, html):
+    cfg, reg, cwd, f = rsetup(tmp_path, html=html)
+    rc, _, err, calls = rrun(reg_args(f), cfg)
+    assert rc == 2 and err.startswith("gpuq-remote: ") and not reg_file(cfg).exists()
+    assert not calls
+
+
+def test_register_over_20_mib(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    with open(f, "r+b") as fh:
+        fh.truncate(20 * 1024 * 1024 + 1)
+    rc, _, err, _ = rrun(reg_args(f), cfg)
+    assert rc == 2 and not reg_file(cfg).exists()
+
+
+def test_register_exactly_20_mib_allowed(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path, html="<html>" + " " * (20 * 1024 * 1024 - 6))
+    assert f.stat().st_size == 20 * 1024 * 1024
+    rc, *_ = rrun(reg_args(f), cfg)
+    assert rc == 0 and reg_file(cfg).exists()
+
+
+def test_register_not_utf8(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    f.write_bytes(b"<html>\xff")
+    rc, *_ = rrun(reg_args(f), cfg)
+    assert rc == 2 and not reg_file(cfg).exists()
+
+
+@pytest.mark.parametrize("summary", ["", "   ", "x" * 301])
+def test_register_summary_empty_or_301_chars(tmp_path, summary):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rc, _, err, _ = rrun(reg_args(f, summary=summary), cfg)
+    assert rc == 2 and "summary" in err and not reg_file(cfg).exists()
+
+
+def test_register_summary_300_chars_ok(tmp_path):
+    # catches: off-by-one on the summary bound
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rc, *_ = rrun(reg_args(f, summary="x" * 300), cfg)
+    assert rc == 0
+
+
+def test_register_data_uri_img_allowed(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path, html='<html><img src="data:image/png;base64,AAAA">')
+    rc, *_ = rrun(reg_args(f), cfg)
+    assert rc == 0
+
+
+def test_register_relative_path(tmp_path):
+    # catches: resolving a relative --path against the record cwd or the real process cwd
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rc, *_ = rrun(["report-register", RID, "--path", "x.html", "--summary", "s"], cfg,
+                  cwd=str(cwd / "reports"))
+    assert rc == 0
+    assert load_registration(cfg.reports_dir, RID)["path"] == str(f)
+
+
+def _git_repo(d):
+    g = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(d)]
+    subprocess.run(g + ["init", "-q"], check=True)
+    subprocess.run(g + ["commit", "-q", "--allow-empty", "-m", "m"], check=True)
+    return subprocess.run(g + ["rev-parse", "HEAD"], capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+def test_register_writes_file(tmp_path):
+    # catches: wrong keys; non-final job included; unsorted jobs; commit not str -> None;
+    # report_commit from the wrong dir; box_gone state
+    recs = [rrec("j2", box="b2", final={"state": "failed", "commit": 7}),
+            rrec("j1", box="b2", final={"state": "done", "commit": "abc"}),
+            rrec("j9", box="b1", status="box_gone"),
+            rrec("j5", box="b1", status="waiting")]
+    cfg, reg, cwd, f = rsetup(tmp_path, recs)
+    head = _git_repo(cwd)
+    rc, out, err, _ = rrun(reg_args(f, summary="sum"), cfg, t=1234.5)
+    assert rc == 0, err
+    d = json.loads(reg_file(cfg).read_text())
+    assert d == {
+        "version": 1, "report_id": RID, "title": RTITLE, "summary": "sum", "path": str(f),
+        "cwd": str(cwd), "session_id": S1,
+        "jobs": [{"box": "b1", "job_id": "j9", "state": "box_gone", "commit": None},
+                 {"box": "b2", "job_id": "j1", "state": "done", "commit": "abc"},
+                 {"box": "b2", "job_id": "j2", "state": "failed", "commit": None}],
+        "report_commit": head, "created_at": 1234.5, "updated_at": 1234.5}
+    assert str(reg_file(cfg)) in out and cfg.report_url_base + RID in out
+    assert not list(cfg.reports_dir.glob(".*"))
+
+
+def test_register_commit_none_in_plain_dir(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rc, *_ = rrun(reg_args(f), cfg)
+    assert rc == 0 and load_registration(cfg.reports_dir, RID)["report_commit"] is None
+
+
+def test_register_again_keeps_created_at(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rrun(reg_args(f, summary="one"), cfg, t=10.0)
+    rc, *_ = rrun(reg_args(f, summary="two"), cfg, t=20.0)
+    d = load_registration(cfg.reports_dir, RID)
+    assert rc == 0 and (d["summary"], d["created_at"], d["updated_at"]) == ("two", 10.0, 20.0)
+
+
+def test_register_early_then_last_job_due_again(tmp_path):
+    # catches: listing a running job in jobs (the report would never be due again)
+    recs = [rrec("a", final={"state": "done"}), rrec("b", status="waiting")]
+    cfg, reg, cwd, f = rsetup(tmp_path, recs)
+    rc, *_ = rrun(reg_args(f), cfg)
+    assert rc == 0
+    assert due_reports(reg.all(), cfg.reports_dir) == []
+    b = reg.get("b1", "b", S1)
+    b.final = {"state": "done"}
+    reg.put(b)
+    assert [d.report_id for d in due_reports(reg.all(), cfg.reports_dir)] == [RID]
+
+
+def test_register_open_session_notifies_once(tmp_path):
+    # catches: no notification, or one per job
+    recs = [rrec("j1", final={"state": "done"}), rrec("j2", final={"state": "failed"})]
+    cfg, reg, cwd, f = rsetup(tmp_path, recs)
+    rc, _, _, calls = rrun(reg_args(f, summary="the sum"), cfg)
+    assert rc == 0 and len(calls) == 1
+    name, msg = calls[0]
+    assert name == "gpuq-report"
+    assert f'report "{RTITLE}": the sum' in msg and cfg.report_url_base + RID in msg
+    assert "j1" in msg and "done" in msg and "j2" in msg and "failed" in msg
+
+
+def test_register_headless_does_not_notify(tmp_path):
+    # catches: notifying from a headless resume
+    recs = [rrec("j1", final={"state": "done"}), rrec("j2", status="resuming", final={"state": "done"})]
+    cfg, reg, cwd, f = rsetup(tmp_path, recs)
+    rc, _, _, calls = rrun(reg_args(f), cfg)
+    assert rc == 0 and calls == [] and reg_file(cfg).exists()
+
+
+def test_register_notify_failure_still_zero(tmp_path):
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    rc, _, err, _ = rrun(reg_args(f), cfg, notifier=lambda n, m: False)
+    assert rc == 0 and "could not notify" in err and reg_file(cfg).exists()
+
+
+def test_register_checks_against_the_cwd_due_report_gives(tmp_path):
+    # catches: register and the due prompt using different cwds (agreement test; the glob
+    # order of Registry.all() happens to equal the (box, job_id) order, see test_report_cwd)
+    from gpuqueue.remote.reports import due_reports
+    cfg, reg = setup(tmp_path)
+    good, other = tmp_path / "good", tmp_path / "other"
+    for d in (good, other):
+        d.mkdir()
+    (good / "x.html").write_text("<html>")
+    fin = {"state": "done"}
+    reg.put(rrec("j1", box="gpu", final=fin, cwd=str(good)))
+    reg.put(rrec("j1", box="gpu-2", final=fin, cwd=str(other)))
+    due = due_reports(reg.all(), cfg.reports_dir)
+    assert due[0].cwd == str(good)
+    rc, _, err, _ = rrun(reg_args(good / "x.html"), cfg)
+    assert rc == 0, err
+
+
+def test_register_registration_write_failure_is_rc2(tmp_path):
+    # catches: a traceback when reports_dir cannot be created
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x")
+    cfg.reports_dir = blocker / "reports"
+    rc, _, err, _ = rrun(reg_args(f), cfg)
+    assert rc == 2 and "could not write the registration" in err
+
+
+def test_register_record_cwd_symlink_accepted(tmp_path):
+    # catches: not resolving the record cwd before the is_relative_to check
+    cfg, reg, cwd, f = rsetup(tmp_path)
+    link = tmp_path / "link"
+    link.symlink_to(cwd)
+    r = reg.get("b1", "j1", S1)
+    r.cwd = str(link)
+    reg.put(r)
+    rc, _, err, _ = rrun(reg_args(f), cfg)
+    assert rc == 0, err
+
+
+def test_register_final_row_without_state(tmp_path):
+    # catches: KeyError on a final row with no state
+    cfg, reg, cwd, f = rsetup(tmp_path, [rrec("j1", final={"exit_code": 0})])
+    rc, *_ = rrun(reg_args(f), cfg)
+    assert rc == 0 and load_registration(cfg.reports_dir, RID)["jobs"][0]["state"] is None
+
+
+# --- wait prints the report section ------------------------------------------------------
+
+from gpuqueue.remote.reports import report_section
+
+
+def _mark(reg, ids, title=RTITLE):
+    for i in ids:
+        r = reg.get("b1", i, S1)
+        r.report_title = title
+        reg.put(r)
+
+
+def test_wait_prints_section_when_report_due(tmp_path):
+    # catches: an open session never told to write a report that became due while it waited,
+    # or the section printed before the results it refers to
+    cfg, reg, clock, alive = wait_setup(tmp_path, [
+        [row("j1", "done", exit_code=0), row("j2", "failed", exit_code=3)]], ids=("j1", "j2"))
+    _mark(reg, ("j1", "j2"))
+    rc, out, err = run_wait(cfg, clock, alive, ids=("j1", "j2"))
+    [d] = due_reports(reg.all(), cfg.reports_dir)
+    section = report_section(d)
+    assert rc == 1 and out.count(section) == 1
+    assert out.index("job j2") < out.index(section) and out.index("job j1") < out.index(section)
+    assert [reg.get("b1", i, S1).status for i in ("j1", "j2")] == ["delivered_live"] * 2
+
+
+def test_wait_prints_no_section_while_report_pending(tmp_path):
+    # catches: printing a section for a report whose other job is still running
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j1", "done", exit_code=0)]],
+                                        ids=("j1", "j2"))
+    _mark(reg, ("j1", "j2"))
+    rc, out, err = run_wait(cfg, clock, alive, ids=("j1",))
+    assert rc == 0 and "job j1" in out and "is due" not in out
+
+
+def test_wait_prints_no_section_for_report_it_did_not_deliver(tmp_path):
+    # catches: printing every due report of the session, not only those this wait completed
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j3", "done", exit_code=0)]],
+                                        ids=("j1", "j3"))
+    _mark(reg, ("j1",))
+    r = reg.get("b1", "j1", S1)
+    r.status, r.final = "delivered_live", {"state": "done"}
+    reg.put(r)
+    assert len(due_reports(reg.all(), cfg.reports_dir)) == 1
+    rc, out, err = run_wait(cfg, clock, alive, ids=("j3",))
+    assert rc == 0 and "job j3" in out and "is due" not in out
+
+
+def test_wait_prints_no_section_when_session_ended(tmp_path):
+    # catches: printing the section on the path that leaves the jobs for the wake timer
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j1", "done", exit_code=0)]],
+                                        alive=False)
+    _mark(reg, ("j1",))
+    rc, out, err = run_wait(cfg, clock, alive)
+    assert rc == 3 and "is due" not in out
+
+
+def test_wait_prints_no_section_without_a_startable_record(tmp_path):
+    # catches: printing the section for a due report whose only unregistered record is box_gone
+    # (nothing would resume it, and the registered job needs no new report)
+    from gpuqueue.remote.reports import write_registration
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("jA", "done", exit_code=0)]],
+                                        ids=("jA", "jB"))
+    _mark(reg, ("jA", "jB"))
+    b = reg.get("b1", "jB", S1)
+    b.status = "box_gone"
+    reg.put(b)
+    write_registration(cfg.reports_dir, {"version": 1, "report_id": RID,
+                                         "jobs": [{"box": "b1", "job_id": "jA"}]})
+    rc, out, err = run_wait(cfg, clock, alive, ids=("jA",))
+    assert rc == 0 and "job jA" in out and "is due" not in out
+    assert reg.get("b1", "jA", S1).status == "delivered_live"
+    d = [d for d in due_reports(reg.all(), cfg.reports_dir)]
+    assert [x.report_id for x in d] == [RID]  # the report is due, it just has nothing startable
+
+
+def test_wait_due_report_prints_results_the_tick_settled(tmp_path):
+    # catches: a report made due by `wait` while a sibling job was settled by the tick
+    # (waiting + final): the open session is told to write the report without ever seeing
+    # that job's result, and the record then stays `waiting` for good once the report is
+    # registered, so its result never reaches the session at all
+    cfg, reg, clock, alive = wait_setup(tmp_path, [[row("j2", "done", exit_code=0)]],
+                                        ids=("j1", "j2"))
+    _mark(reg, ("j1", "j2"))
+    r = reg.get("b1", "j1", S1)
+    r.final = row("j1", "failed", exit_code=7)
+    reg.put(r)
+    rc, out, err = run_wait(cfg, clock, alive, ids=("j2",))
+    assert "is due" in out
+    assert "exit_code: 7" in out
+    assert out.index("exit_code: 7") < out.index("is due")
+    assert reg.get("b1", "j1", S1).status == "delivered_live"
+    assert reg.get("b1", "j1", S1).final["exit_code"] == 7

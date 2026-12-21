@@ -154,13 +154,47 @@ background wait; the job has already ended, so read it with
 That cap counts wall-clock time, so if the laptop is suspended during a
 resume, the suspended time counts too and the resume can be stopped early.
 
+### Run reports
+
+When the owner wants a written report on a run or a sweep, add `--report` to
+every job that belongs to it:
+
+    gpuq-remote submit <box> --report "<title>" [--prefix P] -- <gpuq submit args>
+
+The title is 1-80 printable characters and cannot be only whitespace.
+`submit` refuses `--report` with exit 2 outside a Claude session, because the
+report belongs to the session. Jobs submitted with the same title from the
+same session form one report, so submit every job of a sweep under one title.
+A later job under the same title makes the report due again.
+
+A closed session is woken only when every job of the report has ended, and
+a job whose box is gone counts as ended. A job without `--report` still wakes
+the session as before. In an open session, `gpuq-remote wait` prints a report
+section once the report is due. An open session hears that its report is due
+only through `gpuq-remote wait` on the report's jobs. If the session does not
+wait on them, a headless resume writes the report after the session ends, and
+that resume counts against the daily cap.
+
+When a report section arrives, follow it. We write one self-contained HTML
+file, commit that file only, and never push, because the directory may be on
+`main`. The report must stay under 1 MB, because a larger file cannot be
+committed, so we save figures as PNGs at about 100 dpi or as SVG. Then we run
+
+    gpuq-remote report-register <id> --path <file> --summary "<one line>"
+
+It checks the file. On refusal (exit 2) read the reason, fix the file and run
+it again. A successful registration is written to
+`~/.local/state/gpuq-wake/reports/<id>.json` (config key `reports_dir`), and
+the board link is built from `report_url_base`.
+
 On the laptop, `gpuq`, `gpu-claim` and `gpuq-runner` are on PATH because
 `install-wake.sh` installs the package. They do nothing useful there: the
 queue is on the box.
 
 `install-wake.sh` installs a copy of the code, not a link to the checkout, so
 the timer keeps running the commit that was installed. After pulling a change
-to `gpuq-remote`, re-run `./install-wake.sh` from the repo.
+to `gpuq-remote` (for example `--report` and `report-register`), re-run
+`./install-wake.sh` from the repo.
 
 Without `gpuq-remote`, do it by hand over ssh. The queue is a directory on
 the box, so everything goes through ssh. Source

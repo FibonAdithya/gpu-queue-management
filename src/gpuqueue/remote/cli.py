@@ -4,7 +4,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -16,6 +18,9 @@ from . import liveness
 from .notify import notify_owner
 from .owner import is_owner_repo
 from .registry import Record, Registry
+from .reports import (
+    SUMMARY_MAX, check_report_file, check_title, due_reports, load_registration, record_final,
+    report_cwd, report_section, report_url, reports_of, startable, write_registration)
 from .result import is_final, result_text
 from .ssh import Box, SshFailed
 
@@ -69,6 +74,15 @@ def _submit(a, cfg, reg, env, box_factory, now, cwd) -> int:
              "submit, then use `gpuq-remote wait`")
         return 2
     session = env.get("CLAUDE_CODE_SESSION_ID")
+    if a.report is not None:
+        bad = check_title(a.report)
+        if bad:
+            _err(bad)
+            return 2
+        if not session:
+            _err("--report needs CLAUDE_CODE_SESSION_ID, which is not set, so the report "
+                 "could not be tied to a session; nothing was submitted")
+            return 2
     if session:
         allowed = headless_boxes(reg, session)
         if allowed is not None and a.box not in allowed:
@@ -106,7 +120,7 @@ def _submit(a, cfg, reg, env, box_factory, now, cwd) -> int:
             return 0
         reg.put(Record(job_id=job_id, box=a.box, prefix=prefix, session_id=session,
                        claude_pid=_claude_pid(env), cwd=_session_cwd(cfg, env, session, cwd),
-                       submitted_at=now()))
+                       submitted_at=now(), report_title=a.report))
     except (ValueError, OSError) as e:
         _err(f"job {job_id} was queued but not recorded, so no session will be woken: {e}")
     return 0
@@ -214,12 +228,38 @@ def _wait(a, cfg, reg, env, box_factory, now, sleep, alive) -> int:
             print(result_text(boxes[k[0]], k[1], finals[k], cfg.log_tail_lines,
                               cfg.log_tail_bytes))
     if session and finals:
-        with reg.lock():
+        with reg.lock():  # not re-entrant: nothing below may take it again
             for (box, j) in finals:
                 rec = reg.get(box, j, session)
                 if rec is not None and rec.status == "waiting":
                     rec.status = "delivered_live"
+                    if rec.final is None:  # a final the tick wrote stays
+                        rec.final = finals[(box, j)]
                     reg.put(rec)
+            # reports of this session that this wait completed: the open session writes them
+            due = [d for d in due_reports(reg.all(), cfg.reports_dir)
+                   if d.session_id.lower() == session.lower()
+                   and any((r.box, r.job_id) in finals for r in d.records)
+                   and startable(d, cfg.reports_dir)]
+            # Jobs of those reports that the tick settled while the session was open
+            # (waiting with a final row) reach the session only here. Their results go out
+            # with the section, because once the report is registered no resume covers them.
+            settled = []
+            for d in due:
+                for r in d.records:
+                    if (r.box, r.job_id) in finals:
+                        continue
+                    rec = reg.get(r.box, r.job_id, session)
+                    if rec is not None and rec.status == "waiting" and rec.final is not None:
+                        rec.status = "delivered_live"
+                        reg.put(rec)
+                        settled.append(rec)
+        if settled:
+            from .wake import _result
+            for rec in settled:  # ssh reads after the lock, so the tick is not held up
+                print(_result(box_factory, cfg, rec))
+        for d in due:
+            print(report_section(d))
     if gone:
         return 3
     return 1 if any(f.get("state") != "done" for f in finals.values()) else 0
@@ -264,7 +304,70 @@ def _add_project(a, cfg, reg, env, box_factory, notifier) -> int:
     return r.returncode
 
 
-_USAGE = "usage: gpuq-remote submit BOX [--prefix PREFIX] -- <arguments for gpuq submit>"
+def _report_register(a, cfg, reg, env, notifier, now, cwd) -> int:
+    if not re.fullmatch(r"[0-9a-f]{12}", a.report_id):
+        _err("report id must be 12 lowercase hex digits")
+        return 2
+    session = env.get("CLAUDE_CODE_SESSION_ID")
+    if not session:
+        _err("CLAUDE_CODE_SESSION_ID is not set, so the report's session is unknown")
+        return 2
+    recs = reports_of(reg.by_session(session)).get(a.report_id)
+    if not recs:
+        _err(f"this session has no report {a.report_id}")
+        return 2
+    summary = a.summary.strip()
+    if not summary or len(summary) > SUMMARY_MAX:
+        _err(f"summary must be 1 to {SUMMARY_MAX} characters")
+        return 2
+    rcwd = report_cwd(recs)
+    path = Path(a.path)
+    if not path.is_absolute():
+        path = Path(cwd if cwd is not None else os.getcwd()) / path
+    bad = check_report_file(path, Path(rcwd))
+    if bad:
+        _err(bad)
+        return 2
+    jobs = []
+    for r in sorted(recs, key=lambda r: (r.box, r.job_id)):
+        if record_final(r):
+            fin = r.final or {}
+            commit = fin.get("commit")
+            jobs.append({"box": r.box, "job_id": r.job_id,
+                         "state": fin.get("state") if r.final is not None else "box_gone",
+                         "commit": commit if isinstance(commit, str) else None})
+    try:
+        g = subprocess.run(["git", "-C", rcwd, "rev-parse", "HEAD"],
+                           capture_output=True, text=True)
+        commit = g.stdout.strip() if g.returncode == 0 else None
+    except OSError:
+        commit = None
+    t = now()
+    old = load_registration(cfg.reports_dir, a.report_id)
+    created = old.get("created_at") if old else None
+    entry = {"version": 1, "report_id": a.report_id, "title": recs[0].report_title,
+             "summary": summary, "path": str(path.resolve()), "cwd": rcwd,
+             "session_id": session.lower(), "jobs": jobs, "report_commit": commit,
+             "created_at": created if isinstance(created, (int, float)) else t,
+             "updated_at": t}
+    try:
+        write_registration(cfg.reports_dir, entry)
+    except OSError as e:
+        _err(f"could not write the registration: {e}")
+        return 2
+    url = report_url(cfg.report_url_base, a.report_id)
+    print(cfg.reports_dir / f"{a.report_id}.json")
+    print(url)
+    if headless_boxes(reg, session) is None:
+        notify = notifier or (lambda name, msg: notify_owner(cfg, name, msg))
+        lines = [f'report "{entry["title"]}": {summary}', url]
+        lines += [f"{j['box']} {j['job_id']}: {j['state']}" for j in jobs]
+        if not notify("gpuq-report", "\n".join(lines)):
+            _err("could not notify the owner; the report is registered")
+    return 0
+
+
+_USAGE = "usage: gpuq-remote submit BOX [--prefix PREFIX] [--report TITLE] -- <arguments for gpuq submit>"
 
 
 def _parse_submit(rest: list[str]):
@@ -274,19 +377,23 @@ def _parse_submit(rest: list[str]):
         raise UsageError("missing `--` before the gpuq submit arguments")
     i = rest.index("--")
     own, fwd = rest[:i], rest[i + 1:]
-    prefix, pos, k = None, [], 0
+    prefix, report, pos, k = None, None, [], 0
     while k < len(own):
         x = own[k]
         if x == "--prefix" and k + 1 < len(own):
             prefix, k = own[k + 1], k + 2
         elif x.startswith("--prefix="):
             prefix, k = x[len("--prefix="):], k + 1
+        elif x == "--report" and k + 1 < len(own):
+            report, k = own[k + 1], k + 2
+        elif x.startswith("--report="):
+            report, k = x[len("--report="):], k + 1
         else:
             pos.append(x)
             k += 1
     if len(pos) != 1 or pos[0].startswith("-"):
         raise UsageError("expected exactly one BOX before `--`")
-    return argparse.Namespace(cmd="submit", prefix=prefix, box=pos[0], args=fwd)
+    return argparse.Namespace(cmd="submit", prefix=prefix, report=report, box=pos[0], args=fwd)
 
 
 class UsageError(Exception):
@@ -319,6 +426,10 @@ def main(argv=None, *, env=os.environ, cfg: WakeConfig | None = None, box_factor
     ap.add_argument("--venv")
     ap.add_argument("--commit-artifacts", action="store_true")
     ap.add_argument("--prefix")
+    rr = sub.add_parser("report-register", help="register a finished report file for the board")
+    rr.add_argument("report_id")
+    rr.add_argument("--path", required=True)
+    rr.add_argument("--summary", required=True)
     try:
         argv = list(sys.argv[1:] if argv is None else argv)
         if argv[:1] == ["submit"]:
@@ -338,6 +449,8 @@ def main(argv=None, *, env=os.environ, cfg: WakeConfig | None = None, box_factor
                            cwd if cwd is not None else os.getcwd())
         if a.cmd == "add-project":
             return _add_project(a, cfg, reg, env, box_factory, notifier)
+        if a.cmd == "report-register":
+            return _report_register(a, cfg, reg, env, notifier, now, cwd)
         if a.cmd == "wake-tick":
             from .wake import ClaudeRunner, tick
             notify = notifier or (lambda name, msg: notify_owner(cfg, name, msg))
