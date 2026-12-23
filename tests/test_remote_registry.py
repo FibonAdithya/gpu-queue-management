@@ -1,7 +1,9 @@
+import json
 import multiprocessing
 import os
 import time
 import uuid
+from dataclasses import asdict
 
 import pytest
 
@@ -128,6 +130,21 @@ def test_corrupt_record_skipped_not_fatal(tmp_path, caplog, content):
     bad = tmp_path / "jobs/b1/j2"
     bad.mkdir(parents=True)
     (bad / f"{S1}.json").write_text(content)
+    with caplog.at_level("WARNING"):
+        got = reg.all()
+    assert [r.job_id for r in got] == ["j1"]
+    assert any("j2" in m for m in caplog.messages)
+
+
+def test_bad_field_types_skipped_not_fatal(tmp_path, caplog):
+    # catches: _load building a Record from any JSON object without type-checking
+    # fields, so a bad session_id (e.g. an int) blows up later as an uncaught
+    # ValueError instead of being skipped like other corrupt records
+    reg = Registry(tmp_path)
+    reg.put(rec())
+    bad = tmp_path / "jobs/b1/j2"
+    bad.mkdir(parents=True)
+    (bad / f"{S1}.json").write_text(json.dumps({**asdict(rec(job="j2")), "session_id": 123}))
     with caplog.at_level("WARNING"):
         got = reg.all()
     assert [r.job_id for r in got] == ["j1"]

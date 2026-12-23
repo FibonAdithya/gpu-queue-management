@@ -83,7 +83,15 @@ class Registry:
         if not isinstance(data, dict):
             raise ValueError(f"record is not a JSON object: {path}")
         names = {f.name for f in fields(Record)}
-        return Record(**{k: v for k, v in data.items() if k in names})
+        rec = Record(**{k: v for k, v in data.items() if k in names})
+        _check(rec.box, rec.job_id, rec.session_id)
+        if not isinstance(rec.claude_pid, int | None) or isinstance(rec.claude_pid, bool):
+            raise TypeError(f"claude_pid is not an int: {rec.claude_pid!r}")
+        if not isinstance(rec.cwd, str):
+            raise TypeError(f"cwd is not a str: {rec.cwd!r}")
+        if not isinstance(rec.submitted_at, int | float) or isinstance(rec.submitted_at, bool):
+            raise TypeError(f"submitted_at is not a number: {rec.submitted_at!r}")
+        return rec
 
     def get(self, box: str, job_id: str, session_id: str) -> Record | None:
         path = self._path(box, job_id, str(session_id).lower())
