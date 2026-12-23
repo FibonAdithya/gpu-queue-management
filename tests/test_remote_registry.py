@@ -151,6 +151,26 @@ def test_bad_field_types_skipped_not_fatal(tmp_path, caplog):
     assert any("j2" in m for m in caplog.messages)
 
 
+@pytest.mark.parametrize("field,value", [
+    ("final", "not-a-dict"), ("resume", "not-a-dict"), ("unreachable_since", "soon"),
+    ("orphaned_since", "soon"), ("missing_since", "soon"), ("resumed_at", "soon"),
+    ("report_title", 3), ("notified", 1), ("prefix", 3),
+])
+def test_bad_optional_field_types_skipped_not_fatal(tmp_path, caplog, field, value):
+    # catches: _load only type-checking claude_pid, cwd and submitted_at, so a bad value in
+    # any other field (e.g. final as a string) reaches wake.tick unvalidated and blows up
+    # there as an uncaught TypeError instead of being skipped like other corrupt records
+    reg = Registry(tmp_path)
+    reg.put(rec())
+    bad = tmp_path / "jobs/b1/j2"
+    bad.mkdir(parents=True)
+    (bad / f"{S1}.json").write_text(json.dumps({**asdict(rec(job="j2")), field: value}))
+    with caplog.at_level("WARNING"):
+        got = reg.all()
+    assert [r.job_id for r in got] == ["j1"]
+    assert any("j2" in m for m in caplog.messages)
+
+
 def test_default_optionals_roundtrip(tmp_path):
     # catches: None converted to 0/False/"" in (de)serialisation
     reg = Registry(tmp_path)
