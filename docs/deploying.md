@@ -306,7 +306,8 @@ for the running jobs alone is not enough: the runner admits the next job in
 the same tick in which it collects the last one, so with a job pending the
 box is never idle.
 
-`bootstrap.sh` exits 3 when a job in `$QUEUE_ROOT/running` has a live
+`bootstrap.sh` exits 3 when a job in `running/`, under `$QUEUE_ROOT` or
+under `[queue].root` in `$GPUQ_CONFIG`, has a live
 runner and a restart would follow (any `--init` but `none`, without
 `--dry-run`). It stops before it installs or writes anything, and leaves the
 runner alone. Through `deploy.sh` this shows as `bootstrap PROBLEM` followed
@@ -319,7 +320,7 @@ To restart anyway and lose the running jobs, run this on the box, with the
 same `PYTHON` and `GPUQ_PREFIX` as before:
 
 ```bash
-./bootstrap.sh --restart-running-jobs
+PYTHON=/venv/main/bin/python GPUQ_PREFIX=/workspace ./bootstrap.sh --restart-running-jobs
 ```
 
 `bootstrap.sh` checks once, before installing. A job admitted while it

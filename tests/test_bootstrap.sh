@@ -7,6 +7,8 @@ check() { if eval "$2"; then echo "ok   - $1"; else echo "FAIL - $1"; fails=$((f
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+# bootstrap installs the agent skill into ~/.claude/skills unless told not to.
+export GPUQ_SKILLS_DIR="$tmp/skills"
 
 # The checks that actually run bootstrap need a 3.11+ interpreter with pip.
 # Prefer the repo venv, then any newer python on PATH. If there is none,
@@ -67,6 +69,8 @@ check "dry run reports the queue root it would create" \
 
 GPUQ_PREFIX="$tmp/ws" SUPERVISOR_CONF_DIR="$tmp/conf" \
   bash "$repo/bootstrap.sh" --no-supervisor >/dev/null 2>&1
+check "the skill goes to the test's directory, not the real ~/.claude" \
+  "[ -f '$tmp/skills/gpu-jobs/SKILL.md' ]"
 check "creates the queue tree" "[ -d '$tmp/ws/queue/pending' ]"
 check "creates the claim dir" "[ -d '$tmp/ws/lock/gpu' ]"
 check "writes a config when absent" "[ -f '$tmp/ws/gpuq.toml' ]"
@@ -245,6 +249,44 @@ for contents in '{"runner_pid": 999999999}' '{"runner_pid": null}' '{}' \
   rc=$?
   check "a running file holding '${contents//\"/}' does not block" "[ $rc -eq 0 ]"
 done
+
+# The runner reads [queue].root from the config, which a hand edit can move
+# away from $QUEUE_ROOT.
+conf() {  # $1 prefix, $2 [queue].root
+  mkdir -p "$1"
+  printf '[queue]\nroot = "%s"\n' "$2" > "$1/gpuq.toml"
+}
+conf "$tmp/moved" "$tmp/elsewhere"
+job "$tmp/elsewhere-prefix" j "{\"runner_pid\": $$}"
+mv "$tmp/elsewhere-prefix/queue" "$tmp/elsewhere"
+boot "$tmp/moved" --init systemd
+rc=$?
+check "a job under the config's queue root alone is refused" \
+  "[ $rc -eq 3 ] && grep -q '1 job is running' '$tmp/guard.out'"
+
+conf "$tmp/relative" "moved-queue"
+job "$tmp/relative-prefix" j "{\"runner_pid\": $$}"
+mv "$tmp/relative-prefix/queue" "$tmp/relative/moved-queue"
+boot "$tmp/relative" --init systemd
+rc=$?
+check "a relative queue root is read from the prefix, as the runner does" "[ $rc -eq 3 ]"
+
+job "$tmp/same" j "{\"runner_pid\": $$}"
+ln -s "$tmp/same/queue" "$tmp/same/link"
+conf "$tmp/same" "$tmp/same/link"
+boot "$tmp/same" --init systemd
+rc=$?
+check "one queue root under two names counts a job once" \
+  "[ $rc -eq 3 ] && grep -q '1 job is running' '$tmp/guard.out'"
+
+mkdir -p "$tmp/broken"; echo '[queue' > "$tmp/broken/gpuq.toml"
+boot "$tmp/broken" --init systemd
+rc=$?
+check "a broken config with no running job does not refuse" "[ $rc -eq 0 ]"
+job "$tmp/broken" j "{\"runner_pid\": $$}"
+boot "$tmp/broken" --init systemd
+rc=$?
+check "with a broken config, \$QUEUE_ROOT is still checked" "[ $rc -eq 3 ]"
 
 rm -f "$tmp/busy/env.sh"
 boot "$tmp/busy" --dry-run --init systemd

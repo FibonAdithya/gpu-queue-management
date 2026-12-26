@@ -95,14 +95,28 @@ say "init:        $INIT"
 # A restart kills every running job, so stop here, before anything is
 # installed or written. --init none and --dry-run restart nothing.
 if [ "$INIT" != none ] && [ "$DRY_RUN" -eq 0 ] && [ "$RESTART_RUNNING_JOBS" -eq 0 ]; then
-  running="$("$PYTHON" - "$QUEUE_ROOT/running" <<'PYEOF'
+  running="$("$PYTHON" - "$QUEUE_ROOT" "$GPUQ_CONFIG" "$GPUQ_PREFIX" <<'PYEOF'
 import json
 import os
 import sys
+import tomllib
 from pathlib import Path
 
+queue_root, config, prefix = sys.argv[1:]
+roots = [queue_root]
+# The runner takes its root from the config, which a hand edit can move.
+try:
+    with open(config, "rb") as f:
+        # A relative root is relative to the runner's directory, the prefix.
+        roots.append(os.path.join(prefix, tomllib.load(f)["queue"]["root"]))
+except Exception:
+    pass  # no usable config: check QUEUE_ROOT alone
+
 count = 0
-for path in Path(sys.argv[1]).glob("*.json"):
+# A set of real paths, so that one directory is not counted twice.
+for path in [p for d in {os.path.realpath(os.path.join(r, "running"))
+                         for r in roots}
+             for p in Path(d).glob("*.json")]:
     try:
         pid = json.loads(path.read_bytes())["runner_pid"]
         # 0 and below would name process groups.
