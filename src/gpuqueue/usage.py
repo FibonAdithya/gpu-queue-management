@@ -31,10 +31,12 @@ def _dumps(obj: dict) -> str:
 
 
 def _load(path: Path) -> dict:
-    """The JSON object in `path`, or {} after a missing or torn write."""
+    """The JSON object in `path`, or {} if it is missing or invalid.
+
+    Any other read error raises: the file may be fine."""
     try:
         data = json.loads(path.read_bytes())
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -45,10 +47,10 @@ def _replace(path: Path, obj: dict) -> None:
     os.replace(part, path)
 
 
-def _append(path: Path, obj: dict) -> None:
+def _append(path: Path, line: str) -> None:
     fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o666)
     try:
-        data = (_dumps(obj) + "\n").encode()
+        data = (line + "\n").encode()
         size = os.fstat(fd).st_size
         if size and os.pread(fd, 1, size - 1) != b"\n":
             data = b"\n" + data
@@ -62,8 +64,21 @@ def _day(t: float) -> datetime:
     return datetime.fromtimestamp(t, timezone.utc)
 
 
+_GPU_KEYS = ("uuid", "name", "vram_mb")
+
+
 def _gpu_names(gpus: list[dict]) -> list[dict]:
-    return [{k: g[k] for k in ("uuid", "name", "vram_mb")} for g in gpus]
+    return [{k: g[k] for k in _GPU_KEYS} for g in gpus]
+
+
+def _known_gpus(box: dict) -> list[dict]:
+    """The gpus of an earlier box.json, or [] if they are not a valid list."""
+    gpus = box.get("gpus")
+    if not isinstance(gpus, list) or not all(
+            isinstance(g, dict) and all(k in g for k in _GPU_KEYS)
+            for g in gpus):
+        return []
+    return _gpu_names(gpus)
 
 
 class _Stat:
@@ -125,10 +140,11 @@ class Recorder:
         self._previous: tuple[float | None, float] | None = None
         self._no_gpu = False
         self._gpu_count = 0
-        self._box_without_gpus: dict | None = None
+        self._box: dict = {}                      # as last written
+        self._box_stale = False                   # its gpus are not fresh
         self._pruned: str | None = None
         self._failed = False
-        self._lines: list[dict] = []              # not yet in runs.jsonl
+        self._lines: list[str] = []               # not yet in runs.jsonl
         self._open_steps: list[Callable[[], None]] = []   # not yet done
         self._leftovers_read = False
         # While True, active.json still holds the previous process's runs.
@@ -147,12 +163,16 @@ class Recorder:
                     pid: int) -> None:
         try:
             with self._lock:
+                old = self._runs.pop(job, None)
+                if old is not None:     # its end was never reported
+                    self._queue_end(old, old.t_last, "interrupted", None)
                 run = _Run(job, project, lane, pid,
                            self._clock(), self._mono())
-                self._runs[job] = run
-                self._lines.append({
+                # Queued first: a run that cannot be written is not tracked.
+                self._queue({
                     "ev": "start", "run": run.id, "job": job,
                     "project": project, "lane": lane, "t0": run.t0})
+                self._runs[job] = run
                 self._save()
         except Exception:
             self._report()
@@ -165,14 +185,22 @@ class Recorder:
                 if run is None:
                     return
                 t1 = self._clock() if at is None else at
-                self._lines.append(
-                    {"ev": "end", **run.record(t1, outcome, exit_code)})
+                self._queue_end(run, t1, outcome, exit_code)
                 self._save()
         except Exception:
             self._report()
 
+    def _queue(self, line: dict) -> None:
+        """Serialised now, so that only a failed write is ever retried."""
+        self._lines.append(_dumps(line))
+
+    def _queue_end(self, run: _Run, t1: float, outcome: str,
+                   exit_code: int | None) -> None:
+        self._queue({"ev": "end", **run.record(t1, outcome, exit_code)})
+
     def sample(self) -> None:
         try:
+            self._restore_directory()
             opened = self._try_open()
             if self._sample() and opened:
                 self._failed = False
@@ -187,7 +215,18 @@ class Recorder:
                 self._open_steps.remove(step)
             except Exception:
                 self._report()
+                # Without the directory, "no active.json" proves nothing.
+                if step == self._mkdir:
+                    break
         return not self._open_steps
+
+    def _restore_directory(self) -> None:
+        """Redo `open` if usage/ was removed while we were running."""
+        if self._mkdir in self._open_steps or self.root.is_dir():
+            return
+        redo = [self._mkdir, self._write_box]
+        self._open_steps = redo + [s for s in self._open_steps
+                                   if s not in redo]
 
     def _mkdir(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -200,6 +239,8 @@ class Recorder:
         # No lock while reading: these can take seconds.
         t, now = self._clock(), self._mono()
         machine = self._machine()
+        # Job intervals end where the trees are read.
+        read_at = self._mono() if runs else now
         trees = self._trees([r.pid for r in runs]) if runs else {}
         # The holders on both sides of the GPU reading: one that came or
         # went during it may be in the figures.
@@ -224,6 +265,14 @@ class Recorder:
             self._gpu_count = len(gpus)
             readings = [{"util": g["util"], "vram": g["vram"]} for g in gpus]
 
+        # Before writing: a full disk must still be able to free space.
+        pruned = True
+        try:
+            self._prune(t)
+        except Exception:
+            self._report()
+            pruned = False
+
         with self._lock:
             jobs = []
             for run in runs:
@@ -231,9 +280,13 @@ class Recorder:
                 if self._runs.get(run.job) is not run or run.pid not in trees:
                     continue
                 cpu_s, rss = trees[run.pid]
-                used = (max(cpu_s - run.cpu_s, 0.0) / (now - run.mono)
-                        if now > run.mono else None)
-                run.cpu_s, run.mono, run.t_last = cpu_s, now, t
+                # Over under a second the rate is noise. Keep the baseline,
+                # so that the next sample covers the whole time.
+                used = None
+                if read_at - run.mono >= 1:
+                    used = max(cpu_s - run.cpu_s, 0.0) / (read_at - run.mono)
+                    run.cpu_s, run.mono = cpu_s, read_at
+                run.t_last = t
                 run.n += 1
                 run.cpu.add(used)
                 run.ram.add(rss)
@@ -247,16 +300,14 @@ class Recorder:
                             run.vram.add(gpus[0]["vram"])
                 jobs.append({"run": run.id, "cpu": used, "ram": rss})
             _append(self.root / f"samples-{_day(t):%Y%m%d}.jsonl",
-                    {"t": t, "cpu": cpu, "ram": machine.ram,
-                     "gpu": readings, "jobs": jobs})
+                    _dumps({"t": t, "cpu": cpu, "ram": machine.ram,
+                            "gpu": readings, "jobs": jobs}))
             self._save()
-            if gpus and self._box_without_gpus is not None:
-                box = {**self._box_without_gpus, "gpus": _gpu_names(gpus)}
+            if gpus is not None and self._box_stale:
+                box = {**self._box, "gpus": _gpu_names(gpus)}
                 _replace(self.root / "box.json", box)
-                self._box_without_gpus = None
-
-        self._prune(t)
-        return held
+                self._box, self._box_stale = box, False
+        return held and pruned
 
     def _read_holders(self) -> list[int | None] | None:
         try:
@@ -277,35 +328,31 @@ class Recorder:
         machine = self._machine()
         gpus = self._read_gpus()
         with self._lock:
-            old = _load(self.root / "box.json").get("id")
+            # What we wrote ourselves stands in for a file since removed.
+            old = _load(self.root / "box.json") or self._box
+            old_id = old.get("id")
+            known = _gpu_names(gpus) if gpus is not None else _known_gpus(old)
             box = {"v": 1,
-                   "id": old if isinstance(old, str) and old
+                   "id": old_id if isinstance(old_id, str) and old_id
                    else uuid.uuid4().hex,
                    "host": socket.gethostname(), "cores": machine.cores,
-                   "ram": machine.ram_total,
-                   "gpus": _gpu_names(gpus or [])}
+                   "ram": machine.ram_total, "gpus": known}
+            self._gpu_count = len(known)
             _replace(self.root / "box.json", box)
-            # A failed query is not "no GPU": a later sample fills it in.
-            self._box_without_gpus = box if gpus is None else None
-            self._gpu_count = len(box["gpus"])
+            # A failed query is not "no GPU": a later sample refreshes it.
+            self._box, self._box_stale = box, gpus is None
 
     def _close_leftovers(self) -> None:
         """End the runs a previous runner left in active.json."""
         with self._lock:
             if not self._leftovers_read:
-                try:
-                    active = json.loads(
-                        (self.root / "active.json").read_bytes())
-                except (FileNotFoundError, ValueError):
-                    active = {}          # none, or torn by a power cut
-                if not isinstance(active, dict):
-                    active = {}
+                # {} if there is none, or a power cut tore it.
+                active = _load(self.root / "active.json")
                 runs, t = active.get("runs"), active.get("t")
-                self._lines += [
-                    {"ev": "end", **run, "t1": t,
-                     "outcome": "interrupted", "exit": None}
-                    for run in (runs if isinstance(runs, list) else [])
-                    if isinstance(run, dict)]
+                for run in runs if isinstance(runs, list) else []:
+                    if isinstance(run, dict):
+                        self._queue({"ev": "end", **run, "t1": t,
+                                     "outcome": "interrupted", "exit": None})
                 self._leftovers_read, self._keep_active = True, False
             self._save()
 

@@ -1,8 +1,10 @@
 import json
 import logging
 import os
+import shutil
 import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -737,3 +739,178 @@ def test_one_error_while_only_part_of_open_keeps_failing(w, caplog):
     (w.root / "box.json").rmdir()
     rec.sample()
     assert w.json("box.json")["v"] == 1
+
+
+GPU_BOX = [{"uuid": "GPU-a", "name": "RTX", "vram_mb": 24000}]
+
+
+def test_a_failed_gpu_query_at_restart_keeps_the_known_gpus(w):
+    w.recorder().open()
+    w.gpu_list = None
+    rec = w.recorder()
+    rec.open()
+    assert w.json("box.json")["gpus"] == GPU_BOX
+    rec.sample()
+    assert w.samples()[0]["gpu"] == [{"util": None, "vram": None}]
+    w.gpu_list = [dict(GPU, name="other")]
+    rec.sample()
+    assert w.json("box.json")["gpus"][0]["name"] == "other"
+
+
+@pytest.mark.parametrize("gpus", ['"x"', "[1]", '[{"uuid":"a"}]'])
+def test_an_invalid_old_gpu_list_is_not_kept(w, gpus):
+    w.root.mkdir(parents=True)
+    (w.root / "box.json").write_text('{"id":"abc","gpus":%s}' % gpus)
+    w.gpu_list = None
+    w.recorder().open()
+    assert w.json("box.json")["gpus"] == []
+
+
+def test_starting_a_job_that_is_still_open_closes_the_old_run(w):
+    rec = w.recorder()
+    rec.open()
+    start(rec)
+    w.tree = {PID: (15.0, 100)}
+    w.tick()
+    rec.sample()
+    w.tick()
+    start(rec, "j", PID + 1)
+    assert [(r["ev"], r["run"]) for r in w.lines("runs.jsonl")] == [
+        ("start", f"j@{int(T0 * 1000)}"), ("end", f"j@{int(T0 * 1000)}"),
+        ("start", f"j@{int((T0 + 30) * 1000)}")]
+    e, = w.ends()
+    assert (e["outcome"], e["exit"], e["t1"], e["n"]) == (
+        "interrupted", None, T0 + 15, 1)
+    assert len(w.json("active.json")["runs"]) == 1
+
+
+def test_cpu_over_a_tiny_interval_waits_for_the_next_sample(w):
+    rec = w.recorder()
+    rec.open()
+    start(rec)
+    w.tree = {PID: (0.04, 100)}
+    w.tick(0.001)
+    rec.sample()
+    assert w.samples()[-1]["jobs"] == [
+        {"run": f"j@{int(T0 * 1000)}", "cpu": None, "ram": 100}]
+    w.tree = {PID: (30.0, 300)}
+    w.tick(14.999)
+    rec.sample()
+    assert w.samples()[-1]["jobs"][0]["cpu"] == pytest.approx(2.0)
+    rec.run_ended("j", "done", 0)
+    e, = w.ends()
+    assert (e["n"], e["ram_avg"]) == (2, 200)
+    assert e["cpu_peak"] == pytest.approx(2.0)
+
+
+def test_job_cpu_is_timed_next_to_the_tree_reading(w):
+    def machine():
+        w.m += 5                      # a slow reading before the trees
+        return Machine(1.0, 8.0, 1, 2)
+
+    rec = w.recorder(machine=machine)
+    rec.open()
+    start(rec)
+    started = w.m
+    w.tree = {PID: (30.0, 100)}
+    w.m = started + 10
+    rec.sample()
+    assert w.samples()[0]["jobs"][0]["cpu"] == 2.0
+
+
+def test_leftovers_wait_for_a_directory_that_appears_later(w, monkeypatch):
+    leftover(w)
+    aside = w.root.with_name("aside")
+    w.root.rename(aside)
+    real = Path.mkdir
+
+    def mkdir(self, *a, **kw):
+        if self == w.root:
+            raise OSError("not mounted")
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    rec = w.recorder()
+    rec.open()
+    assert not w.root.exists()
+    aside.rename(w.root)              # the late mount
+    monkeypatch.setattr(Path, "mkdir", real)
+    start(rec, "new")
+    rec.sample()
+    assert outcomes(w) == [("old", "interrupted")]
+
+
+def test_a_line_that_cannot_be_serialised_does_not_block_the_others(w):
+    rec = w.recorder()
+    rec.open()
+    rec.run_started("bad", object(), "gpu", 1)
+    start(rec, "a")
+    start(rec, "b", PID + 1)
+    rec.run_ended("a", object(), 0)
+    rec.run_ended("b", "done", 0)
+    assert [(r["ev"], r["job"]) for r in w.lines("runs.jsonl")] == [
+        ("start", "a"), ("start", "b"), ("end", "b")]
+    assert w.json("active.json")["runs"] == []
+
+
+def test_old_samples_are_pruned_even_when_writes_fail(w, monkeypatch):
+    w.root.mkdir(parents=True)
+    old = w.root / "samples-20000101.jsonl"
+    old.write_text("")
+
+    def full(fd, data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("os.write", full)
+    w.recorder().sample()
+    assert not old.exists()
+
+
+def test_a_failed_prune_does_not_stop_samples(w, caplog):
+    (w.root / "samples-20000101.jsonl").mkdir(parents=True)
+    rec = w.recorder()
+    rec.sample()
+    rec.sample()
+    assert len([s for p in w.root.glob("samples-2026*.jsonl")
+                for s in w.lines(p.name)]) == 2
+    assert [r.levelno for r in caplog.records] == [logging.ERROR]
+
+
+@pytest.mark.parametrize("gpus_after", [[dict(GPU)], None])
+def test_a_deleted_usage_directory_comes_back(w, gpus_after):
+    rec = w.recorder()
+    rec.open()
+    before = w.json("box.json")
+    start(rec)
+    shutil.rmtree(w.root)
+    w.gpu_list = gpus_after
+    w.tick()
+    rec.sample()
+    assert w.json("box.json") == before
+    assert len(w.samples()) == 1
+    assert [r["job"] for r in w.json("active.json")["runs"]] == ["j"]
+
+
+def test_a_box_json_read_error_never_replaces_the_id(w, monkeypatch, caplog):
+    w.recorder().open()
+    before = w.json("box.json")
+    real = Path.read_bytes
+    broken = [True]
+
+    def read_bytes(self):
+        if broken and self.name == "box.json":
+            raise OSError(5, "I/O error")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    rec = w.recorder()
+    rec.open()
+    rec.sample()
+    assert json.loads((w.root / "box.json").read_text()) == before
+    assert [r.levelno for r in caplog.records] == [logging.ERROR]
+    broken.clear()
+    w.tick()
+    monkeypatch.setattr("socket.gethostname", lambda: "renamed")
+    rec.sample()
+    after = w.json("box.json")
+    assert (after["id"], after["host"]) == (before["id"], "renamed")
