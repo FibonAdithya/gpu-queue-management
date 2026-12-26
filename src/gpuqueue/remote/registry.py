@@ -40,6 +40,33 @@ class Record:
     report_title: str | None = None
 
 
+# Field -> allowed types; a field here may also be bool only if bool is listed explicitly,
+# since bool is a subclass of int and every numeric field here means a real number.
+_FIELD_TYPES: dict[str, tuple[type, ...]] = {
+    "prefix": (str,),
+    "cwd": (str,),
+    "status": (str,),
+    "claude_pid": (int, type(None)),
+    "submitted_at": (int, float),
+    "final": (dict, type(None)),
+    "unreachable_since": (int, float, type(None)),
+    "orphaned_since": (int, float, type(None)),
+    "missing_since": (int, float, type(None)),
+    "resume": (dict, type(None)),
+    "resumed_at": (int, float, type(None)),
+    "resume_exit": (int, type(None)),
+    "notified": (bool,),
+    "report_title": (str, type(None)),
+}
+
+
+def _check_types(rec: Record) -> None:
+    for name, types in _FIELD_TYPES.items():
+        v = getattr(rec, name)
+        if (isinstance(v, bool) and bool not in types) or not isinstance(v, types):
+            raise TypeError(f"{name} has the wrong type: {v!r}")
+
+
 def _check(box: str, job_id: str, session_id: str) -> None:
     if not isinstance(box, str) or not _BOX.match(box) or box in (".", ".."):
         raise ValueError(f"bad box name {box!r}")
@@ -83,7 +110,10 @@ class Registry:
         if not isinstance(data, dict):
             raise ValueError(f"record is not a JSON object: {path}")
         names = {f.name for f in fields(Record)}
-        return Record(**{k: v for k, v in data.items() if k in names})
+        rec = Record(**{k: v for k, v in data.items() if k in names})
+        _check(rec.box, rec.job_id, rec.session_id)
+        _check_types(rec)
+        return rec
 
     def get(self, box: str, job_id: str, session_id: str) -> Record | None:
         path = self._path(box, job_id, str(session_id).lower())

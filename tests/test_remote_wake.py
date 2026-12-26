@@ -262,6 +262,39 @@ def test_tick_runs_settle_under_lock(tmp_path):
     assert reg.get("a", "j1", S1).final == row
 
 
+def test_tick_tolerates_bad_record(tmp_path):
+    # catches: a record with a bad field type (e.g. session_id as an int) making
+    # all() return it unvalidated, so a later _check (via get/put) raises and
+    # aborts the whole tick instead of just skipping that one record
+    reg = mk(tmp_path)
+    row = {"id": "j1", "state": "done"}
+    bad = tmp_path / "state/jobs/a/j2"
+    bad.mkdir(parents=True)
+    (bad / f"{S1}.json").write_text(json.dumps({
+        "job_id": "j2", "box": "a", "prefix": "/w", "session_id": 123,
+        "claude_pid": 1, "cwd": "/x", "submitted_at": NOW - 100}))
+    tick(reg, cfg(tmp_path), box_factory=Boxes({"a": [row]}), now=NOW, notifier=Notes(),
+         claude_runner=Runner(), session_alive=lambda sid: True)
+    assert reg.get("a", "j1", S1).final == row
+
+
+def test_tick_tolerates_bad_final_type(tmp_path):
+    # catches: _notify_resumes reading `(r.final or {}).get("state")` unguarded, so a
+    # record with a non-dict final (e.g. from a corrupted file) crashes the whole tick
+    # instead of being skipped like other corrupt records
+    reg = mk(tmp_path)
+    row = {"id": "j1", "state": "done"}
+    bad = tmp_path / "state/jobs/a/j2"
+    bad.mkdir(parents=True)
+    (bad / f"{S1}.json").write_text(json.dumps({
+        "job_id": "j2", "box": "a", "prefix": "/w", "session_id": S1,
+        "claude_pid": 1, "cwd": "/x", "submitted_at": NOW - 100,
+        "status": "resumed", "resumed_at": NOW - 10, "final": "oops"}))
+    tick(reg, cfg(tmp_path), box_factory=Boxes({"a": [row]}), now=NOW, notifier=Notes(),
+         claude_runner=Runner(), session_alive=lambda sid: True)
+    assert reg.get("a", "j1", S1).final == row
+
+
 def test_wake_tick_cli(tmp_path):
     reg = mk(tmp_path)
     row = {"id": "j1", "state": "done"}
