@@ -24,7 +24,7 @@ from . import git_ops
 from . import jobdirs
 from . import ledger
 from .bugreport import CallerError, signature
-from .claim import gpu_claim, ClaimBusy
+from .claim import gpu_claim, ClaimBusy, claim_dir
 from .config import RunnerConfig, ProjectConfig, load_config
 from .executor import (start_job, poll_job, kill_job, JobResult, RunningJob,
                        StartFailed)
@@ -33,6 +33,7 @@ from .preflight import preflight, PreflightFailed
 from .queue import QueueRoot, STATES
 from .reaper import reap, MAX_ATTEMPTS, WATCHDOG_STRIKES
 from .spec import JobSpec
+from .usage import NullRecorder
 
 log = logging.getLogger("gpuqueue.runner")
 
@@ -111,6 +112,8 @@ class Runner:
         # inside PREFLIGHT_TTL_S reuses it. See _preflight_cached.
         self._preflight_at: float | None = None
         self._preflight_result: PreflightFailed | None = None
+        # What each job run used. cli_runner replaces this when it samples.
+        self.recorder = NullRecorder()
 
     # --- lifecycle ----------------------------------------------------
     def run_forever(self) -> None:
@@ -402,11 +405,13 @@ class Runner:
                 kill_job(active.running)
             except Exception as e:
                 log.warning("shutdown: could not kill %s: %s", job_id, e)
+            killed_at = time.time()
             try:
                 self._release_card(active)
             except Exception as e:
                 log.error("shutdown: could not release the card after %s: %s",
                           job_id, e)
+            self.recorder.run_ended(job_id, "stopped", None, at=killed_at)
             try:
                 self._remove_worktree(active)
                 spec = active.running.spec
@@ -885,8 +890,23 @@ class Runner:
             # record to it now is what lets the watchdog and the orphan
             # sweep tell this job's VRAM from a co-tenant's.
             ledger.set_usage_pid(claim_record, running.pid)
+        # After the claim names the job, so no sample sees one without it.
+        self.recorder.run_started(spec.id, spec.project, spec.lane,
+                                  running.pid)
         log.info("started %s (%s lane, pid %d)", spec.id, spec.lane, running.pid)
         return True
+
+    def card_holders(self) -> list[int | None]:
+        """The usage_pid of each live claim on the card.
+
+        Called on the sampler thread, so it only reads: no lock, and only a
+        card key already asked for, never a new nvidia-smi."""
+        key = self._card_key
+        if key is None:
+            return []
+        directory = self.cfg.claim_dir or claim_dir()
+        records = ledger.records_for(key, directory)
+        return [r.usage_pid for r in ledger.live_records(records)]
 
     def _job_dirs(self, spec: JobSpec) -> tuple[Path, Path]:
         """Create the job's output directory and its project's cache.
@@ -936,6 +956,7 @@ class Runner:
         return finished
 
     def _settle(self, active: Active, result: JobResult) -> None:
+        exited_at = time.time()     # before the git work below
         spec = active.running.spec
         # Free the card before the git work: artifact commits can take a
         # while and nothing about them needs the GPU.
@@ -958,6 +979,8 @@ class Runner:
         if not ok and self._hit_by_a_convicted_co_tenant(spec, active, result):
             self._remove_worktree(active)
             self.queue.requeue(spec)
+            self.recorder.run_ended(spec.id, "requeued", result.exit_code,
+                                    at=exited_at)
             log.info("%s requeued: OOMed while a co-tenant was convicted of "
                      "exceeding its declaration", spec.id)
             return
@@ -981,6 +1004,8 @@ class Runner:
 
         self._remove_worktree(active)
         self.queue.finish(spec, ok=ok)
+        self.recorder.run_ended(spec.id, "done" if ok else "failed",
+                                result.exit_code, at=exited_at)
         if artifact_exc is not None:
             self._report_bug(artifact_exc, "artifacts", spec)
         log.info("%s %s", spec.id, "done" if ok else f"failed: {spec.error}")

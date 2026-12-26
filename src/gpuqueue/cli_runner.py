@@ -10,6 +10,10 @@ from pathlib import Path
 from .claim import claim_dir
 from .config import load_config, default_config_path, ConfigError
 from .runner import Runner
+from .usage import Recorder, Sampler
+
+# Covers one 5 s nvidia-smi query, inside the 30 s allowed to stop.
+_SAMPLER_JOIN_S = 6.0
 
 
 def _warn_if_gpu_claim_disagrees(path: Path, cfg) -> None:
@@ -89,7 +93,26 @@ def main(argv: list[str] | None = None) -> int:
     if args.once:
         runner.tick()
         return 0
-    runner.run_forever()
+    sampler = None
+    if cfg.usage_interval_s > 0:
+        # Optional: whatever fails here, the jobs still run.
+        try:
+            recorder = Recorder(cfg.queue_root / "usage",
+                                keep_days=cfg.usage_keep_days,
+                                holders=runner.card_holders)
+            recorder.open()
+            runner.recorder = recorder
+            thread = Sampler(recorder, cfg.usage_interval_s)
+            thread.start()          # raises at the box's process limit
+            sampler = thread        # only a started thread can be joined
+        except Exception:
+            logging.error("usage sampling is not running", exc_info=True)
+    try:
+        runner.run_forever()
+    finally:
+        if sampler is not None:
+            sampler.stop()
+            sampler.join(timeout=_SAMPLER_JOIN_S)
     logging.info("runner stopped")
     return 0
 

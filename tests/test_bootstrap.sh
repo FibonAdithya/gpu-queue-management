@@ -7,6 +7,8 @@ check() { if eval "$2"; then echo "ok   - $1"; else echo "FAIL - $1"; fails=$((f
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+# bootstrap installs the agent skill into ~/.claude/skills unless told not to.
+export GPUQ_SKILLS_DIR="$tmp/skills"
 
 # The checks that actually run bootstrap need a 3.11+ interpreter with pip.
 # Prefer the repo venv, then any newer python on PATH. If there is none,
@@ -67,6 +69,8 @@ check "dry run reports the queue root it would create" \
 
 GPUQ_PREFIX="$tmp/ws" SUPERVISOR_CONF_DIR="$tmp/conf" \
   bash "$repo/bootstrap.sh" --no-supervisor >/dev/null 2>&1
+check "the skill goes to the test's directory, not the real ~/.claude" \
+  "[ -f '$tmp/skills/gpu-jobs/SKILL.md' ]"
 check "creates the queue tree" "[ -d '$tmp/ws/queue/pending' ]"
 check "creates the claim dir" "[ -d '$tmp/ws/lock/gpu' ]"
 check "writes a config when absent" "[ -f '$tmp/ws/gpuq.toml' ]"
@@ -170,6 +174,134 @@ else
   check "left to choose, a systemctl with no running systemd is not used" \
     "! grep -q 'gpuq-runner.service' <<<'$out'"
 fi
+
+# -------------------------------------------- a restart over running jobs
+#
+# A restart kills every running job, so bootstrap refuses while one has a
+# live runner. The stand-in interpreter records pip calls instead of making
+# them: that shows whether bootstrap got as far as installing.
+cat > "$tmp/py-logpip" <<FAKE
+#!/bin/bash
+[ "\$1 \$2" = "-m pip" ] && { echo "\$*" >> '$tmp/pip.log'; exit 0; }
+exec '$(command -v "$PYTHON")' "\$@"
+FAKE
+chmod +x "$tmp/py-logpip"
+job() {   # $1 prefix, $2 job id, $3 file contents
+  mkdir -p "$1/queue/running"
+  printf '%s\n' "$3" > "$1/queue/running/$2.json"
+}
+boot() {  # $1 prefix, the rest are bootstrap's flags
+  local prefix="$1"; shift
+  PYTHON="$tmp/py-logpip" GPUQ_PREFIX="$prefix" GPUQ_SKILLS_DIR="$tmp/skills" \
+    bash "$repo/bootstrap.sh" "$@" >"$tmp/guard.out" 2>&1
+}
+
+job "$tmp/busy" j "{\"runner_pid\": $$}"
+: > "$tmp/systemctl.log"; rm -f "$tmp/pip.log"
+boot "$tmp/busy" --init systemd
+rc=$?
+check "a running job stops bootstrap with exit 3" "[ $rc -eq 3 ]"
+check "the refusal counts the job" "grep -q '1 job is running' '$tmp/guard.out'"
+# deploy.sh shows the last five lines of a bootstrap that did not finish.
+check "the refusal and its flag are in the lines deploy.sh shows" \
+  "tail -5 '$tmp/guard.out' | grep -q '1 job is running' &&
+   tail -5 '$tmp/guard.out' | grep -q -- '--restart-running-jobs'"
+check "the refusal comes before pip" "[ ! -e '$tmp/pip.log' ]"
+check "the refusal writes nothing" \
+  "[ ! -e '$tmp/busy/env.sh' ] && [ ! -e '$tmp/busy/gpuq.toml' ] && [ ! -e '$tmp/busy/queue/pending' ]"
+check "the refusal calls no service manager" "[ ! -s '$tmp/systemctl.log' ]"
+
+# The venv for a pip-less interpreter is an install too.
+cat > "$tmp/py-guard-nopip" <<FAKE
+#!/bin/bash
+[ "\$1 \$2" = "-c import pip" ] && exit 1
+exec '$tmp/py-logpip' "\$@"
+FAKE
+chmod +x "$tmp/py-guard-nopip"
+PYTHON="$tmp/py-guard-nopip" GPUQ_PREFIX="$tmp/busy" \
+  bash "$repo/bootstrap.sh" --init systemd >/dev/null 2>&1
+rc=$?
+check "the refusal comes before a venv is created" \
+  "[ $rc -eq 3 ] && [ ! -e '$tmp/busy/venv' ]"
+
+# pid 1 is another user's unless this runs as root; either way it is alive.
+job "$tmp/busy2" a "{\"runner_pid\": $$}"
+job "$tmp/busy2" b '{"runner_pid": 1}'
+boot "$tmp/busy2" --init systemd
+rc=$?
+check "two running jobs, one of another user's runner, are both counted" \
+  "[ $rc -eq 3 ] && grep -q '2 jobs are running' '$tmp/guard.out'"
+
+rm -f "$tmp/pip.log"
+boot "$tmp/busy" --init systemd --restart-running-jobs
+rc=$?
+check "--restart-running-jobs goes ahead" "[ $rc -eq 0 ] && [ -e '$tmp/pip.log' ]"
+
+# Nothing here names a live runner. 0 and -1 would name process groups.
+n=0
+for contents in '{"runner_pid": 999999999}' '{"runner_pid": null}' '{}' \
+    '{"runner_pid": 0}' '{"runner_pid": -1}' '{"runner_pid": "1"}' \
+    '{"runner_pid": 1.5}' '{"runner_pid": true}' \
+    '{"runner_pid": 99999999999999999999}' '[1]' 'not json' ''; do
+  n=$((n+1))
+  job "$tmp/idle$n" j "$contents"
+  boot "$tmp/idle$n" --init systemd
+  rc=$?
+  check "a running file holding '${contents//\"/}' does not block" "[ $rc -eq 0 ]"
+done
+
+# The runner reads [queue].root from the config, which a hand edit can move
+# away from $QUEUE_ROOT.
+conf() {  # $1 prefix, $2 [queue].root
+  mkdir -p "$1"
+  printf '[queue]\nroot = "%s"\n' "$2" > "$1/gpuq.toml"
+}
+conf "$tmp/moved" "$tmp/elsewhere"
+job "$tmp/elsewhere-prefix" j "{\"runner_pid\": $$}"
+mv "$tmp/elsewhere-prefix/queue" "$tmp/elsewhere"
+boot "$tmp/moved" --init systemd
+rc=$?
+check "a job under the config's queue root alone is refused" \
+  "[ $rc -eq 3 ] && grep -q '1 job is running' '$tmp/guard.out'"
+
+conf "$tmp/relative" "moved-queue"
+job "$tmp/relative-prefix" j "{\"runner_pid\": $$}"
+mv "$tmp/relative-prefix/queue" "$tmp/relative/moved-queue"
+boot "$tmp/relative" --init systemd
+rc=$?
+check "a relative queue root is read from the prefix, as the runner does" "[ $rc -eq 3 ]"
+
+job "$tmp/same" j "{\"runner_pid\": $$}"
+ln -s "$tmp/same/queue" "$tmp/same/link"
+conf "$tmp/same" "$tmp/same/link"
+boot "$tmp/same" --init systemd
+rc=$?
+check "one queue root under two names counts a job once" \
+  "[ $rc -eq 3 ] && grep -q '1 job is running' '$tmp/guard.out'"
+
+mkdir -p "$tmp/broken"; echo '[queue' > "$tmp/broken/gpuq.toml"
+boot "$tmp/broken" --init systemd
+rc=$?
+check "a broken config with no running job does not refuse" "[ $rc -eq 0 ]"
+check "a broken config is reported in one line" \
+  "[ \$(grep -c 'checked only $tmp/broken/queue for running jobs' '$tmp/guard.out') -eq 1 ]"
+boot "$tmp/noconf" --init systemd
+rc=$?
+check "a config that does not exist yet is not reported" \
+  "[ $rc -eq 0 ] && ! grep -q 'for running jobs' '$tmp/guard.out'"
+job "$tmp/broken" j "{\"runner_pid\": $$}"
+boot "$tmp/broken" --init systemd
+rc=$?
+check "with a broken config, \$QUEUE_ROOT is still checked" "[ $rc -eq 3 ]"
+
+rm -f "$tmp/busy/env.sh"
+boot "$tmp/busy" --dry-run --init systemd
+rc=$?
+check "a dry run restarts nothing, so it does not refuse" "[ $rc -eq 0 ]"
+boot "$tmp/busy" --init none
+rc=$?
+check "--init none restarts nothing, so it does not refuse" \
+  "[ $rc -eq 0 ] && [ -f '$tmp/busy/env.sh' ]"
 
 # ----------------------------------------------------- a box without pip
 #

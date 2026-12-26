@@ -46,6 +46,13 @@ point `bootstrap.sh` at the right one with `PYTHON=/path/to/python3.11`.
 The interpreter does not need pip: without it, `bootstrap.sh` installs
 into a venv it creates under the prefix.
 
+The runner records what the box and each job used under `<queue root>/usage`;
+`docs/design.md` describes the files. Two keys under `[queue]` in
+`gpuq.toml` control it, and a config without them gets these values:
+
+    usage_interval_s = 15   # seconds between readings; 0 turns recording off
+    usage_keep_days = 14    # days of readings kept; the list of runs is never deleted
+
 A box with no GPU works as a CPU job queue. `deploy.sh` verifies it as
 such, and `skills/gpu-jobs/SKILL.md` covers submitting to it over ssh.
 

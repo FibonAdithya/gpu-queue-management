@@ -1,6 +1,7 @@
 """Runner configuration. Every project the runner serves is declared here."""
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -91,6 +92,8 @@ class RunnerConfig:
     claim_dir: Path | None = None
     kill_orphan_cuda: bool = True
     orphan_cuda_interval_s: float = 60.0
+    usage_interval_s: float = 15.0       # 0 turns usage sampling off
+    usage_keep_days: int = 14
     projects: dict[str, ProjectConfig] = field(default_factory=dict)
     autofix: AutofixConfig = field(default_factory=AutofixConfig)
 
@@ -128,6 +131,25 @@ def _as_bool(value, key: str, default: bool) -> bool:
         if s in _FALSE:
             return False
     raise ConfigError(f"{key} must be true or false, got {value!r}")
+
+
+def _usage_settings(queue: dict) -> tuple[float, int]:
+    try:
+        interval = float(queue.get("usage_interval_s", 15.0))
+    except (TypeError, ValueError):
+        interval = math.nan
+    # A day at most: Event.wait raises on inf or a huge number, which would
+    # end the sampler thread. nan fails both comparisons.
+    if not 0 <= interval <= 86400:
+        raise ConfigError(
+            "[queue].usage_interval_s must be a number from 0 to 86400")
+    try:
+        keep_days = int(queue.get("usage_keep_days", 14))
+    except (TypeError, ValueError, OverflowError):     # int(inf) overflows
+        keep_days = 0
+    if keep_days < 1:
+        raise ConfigError("[queue].usage_keep_days must be a number >= 1")
+    return interval, keep_days
 
 
 def vram_policy(path: Path | None = None) -> tuple[int | None, int]:
@@ -248,6 +270,7 @@ def load_config(path: Path) -> RunnerConfig:
         )
 
     claim_dir = queue.get("claim_dir")
+    usage_interval_s, usage_keep_days = _usage_settings(queue)
 
     a = data.get("autofix") or {}
     repo = a.get("repo")
@@ -285,6 +308,8 @@ def load_config(path: Path) -> RunnerConfig:
         kill_orphan_cuda=_as_bool(queue.get("kill_orphan_cuda"),
                                   "[queue].kill_orphan_cuda", True),
         orphan_cuda_interval_s=float(queue.get("orphan_cuda_interval_s", 60.0)),
+        usage_interval_s=usage_interval_s,
+        usage_keep_days=usage_keep_days,
         projects=projects,
         autofix=autofix,
     )

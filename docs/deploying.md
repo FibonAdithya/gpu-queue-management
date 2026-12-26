@@ -233,6 +233,8 @@ ssh $BOX 'cd /workspace/gpu-queue-management &&
 
 Flags: `--dry-run`, and `--init supervisor|systemd|none`. `--no-supervisor`
 is the older spelling of `--init none` and still works.
+`--restart-running-jobs` is described under
+[Updating a box](#updating-a-box).
 
 It also writes `$GPUQ_PREFIX/env.sh`, which exports `PATH`, `QUEUE_ROOT`,
 `GPU_CLAIM_DIR` and `GPUQ_CONFIG` as this install uses them. Source it in
@@ -292,6 +294,38 @@ runners work one queue.
 **The first run always reports a failed clone.** It writes a config full of
 example placeholders and tells you to edit it, so there is nothing real to
 clone yet. It is not fatal and everything else still installs.
+
+### Updating a box
+
+Updating a box restarts the runner, and a restart kills every running job.
+The job loses the work it has done. The new runner requeues it once, and
+fails it instead if it has already been requeued.
+
+So update a box when `gpuq list` shows nothing pending or running. Waiting
+for the running jobs alone is not enough: the runner admits the next job in
+the same tick in which it collects the last one, so with a job pending the
+box is never idle.
+
+`bootstrap.sh` exits 3 when a job in `running/`, under `$QUEUE_ROOT` or
+under `[queue].root` in `$GPUQ_CONFIG`, has a live
+runner and a restart would follow (any `--init` but `none`, without
+`--dry-run`). It stops before it installs or writes anything, and leaves the
+runner alone. Through `deploy.sh` this shows as `bootstrap PROBLEM` followed
+by the message, and exit status 1. `deploy.sh` has by then already checked
+out the new code on the box. The install is editable, so `gpuq` and
+`gpu-claim` run the new code while the runner keeps the old, until you
+rerun the deploy.
+
+To restart anyway and lose the running jobs, run this on the box, with the
+same `PYTHON` and `GPUQ_PREFIX` as before:
+
+```bash
+PYTHON=/venv/main/bin/python GPUQ_PREFIX=/workspace ./bootstrap.sh --restart-running-jobs
+```
+
+`bootstrap.sh` checks once, before installing. A job admitted while it
+installs is still killed, which is the other reason to wait for an empty
+pending list.
 
 ### Upgrading past the VRAM ledger
 
