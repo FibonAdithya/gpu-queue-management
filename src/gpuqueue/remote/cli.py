@@ -110,14 +110,22 @@ def _submit(a, cfg, reg, env, box_factory, now, cwd) -> int:
         _err("no session (CLAUDE_CODE_SESSION_ID is not set); no session will be woken "
              f"when {job_id} ends")
         return 0
+    # `gpuq submit --dedupe-key` can return the id of a job already recorded for this
+    # session; overwriting that record would reset a `resuming` record to `waiting` and
+    # drop its resume handle and final result. A record that fails to parse (TypeError, a
+    # bad field type) is still a record: it must not be overwritten either.
     try:
-        # `gpuq submit --dedupe-key` can return the id of a job already recorded for this
-        # session; overwriting that record would reset a `resuming` record to `waiting` and
-        # drop its resume handle and final result
-        if reg.get(a.box, job_id, session) is not None:
-            _err(f"job {job_id} on {a.box} was already recorded for this session; "
-                 "its record is left unchanged")
-            return 0
+        exists = reg.get(a.box, job_id, session) is not None
+    except TypeError:
+        exists = True
+    except (ValueError, OSError) as e:
+        _err(f"job {job_id} was queued but not recorded, so no session will be woken: {e}")
+        return 0
+    if exists:
+        _err(f"job {job_id} on {a.box} was already recorded for this session; "
+             "its record is left unchanged")
+        return 0
+    try:
         reg.put(Record(job_id=job_id, box=a.box, prefix=prefix, session_id=session,
                        claude_pid=_claude_pid(env), cwd=_session_cwd(cfg, env, session, cwd),
                        submitted_at=now(), report_title=a.report))

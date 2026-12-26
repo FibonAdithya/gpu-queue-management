@@ -155,6 +155,8 @@ def test_bad_field_types_skipped_not_fatal(tmp_path, caplog):
     ("final", "not-a-dict"), ("resume", "not-a-dict"), ("unreachable_since", "soon"),
     ("orphaned_since", "soon"), ("missing_since", "soon"), ("resumed_at", "soon"),
     ("report_title", 3), ("notified", 1), ("prefix", 3),
+    ("status", 3), ("cwd", 3), ("claude_pid", "3"), ("submitted_at", "soon"),
+    ("resume_exit", "0"), ("submitted_at", True),
 ])
 def test_bad_optional_field_types_skipped_not_fatal(tmp_path, caplog, field, value):
     # catches: _load only type-checking claude_pid, cwd and submitted_at, so a bad value in

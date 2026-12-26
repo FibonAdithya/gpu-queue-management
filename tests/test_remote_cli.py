@@ -649,6 +649,20 @@ def test_submit_returning_recorded_id_leaves_record_unchanged(tmp_path):
     assert reg.get("a", "j1", S1) == before
 
 
+def test_submit_returning_id_with_bad_record_type_still_reports_recorded(tmp_path):
+    # catches: reg.get's _check_types raising TypeError on a corrupt existing record,
+    # which _submit's except (ValueError, OSError) does not catch, so a --dedupe-key
+    # resubmit crashes instead of printing "already recorded" and returning 0
+    cfg, reg = setup(tmp_path, result=cp(0, "j1\n"))
+    before = Record(job_id="j1", box="a", prefix="/p", session_id=S1, claude_pid=7,
+                    cwd="/start", submitted_at=5.0, status="resuming", final="oops")
+    reg.put(before)
+    rc, out, err = run(["submit", "a", "--", "--dedupe-key", "k", "--", "python", "x.py"],
+                       cfg, ENV)
+    assert (rc, out) == (0, "j1\n")
+    assert "already recorded" in err
+
+
 TITLE = "lr sweep, \"v2\" — naïve $X"
 
 
