@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import threading
 from datetime import datetime, timedelta, timezone
 
@@ -550,3 +551,176 @@ def test_null_recorder_does_nothing():
     rec.run_ended("j", "done", 0, at=1.0)
     rec.run_ended("j", "done", None)
     rec.sample()
+
+
+def one_gpu_sample(w, holders):
+    """One sample of a run whose holders() calls give `holders` in turn."""
+    answers = iter(holders)
+
+    def read():
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    rec = w.recorder(holders=read)
+    rec.open()
+    start(rec)
+    w.tree = {PID: (15.0, 100)}
+    w.tick()
+    rec.sample()
+    rec.run_ended("j", "done", 0)
+    assert len(w.samples()) == 1
+    e, = w.ends()
+    assert e["n"] == 1
+    return e
+
+
+@pytest.mark.parametrize("before, after", [
+    ([PID, 999], [PID]),        # a co-holder leaves during the GPU reading
+    ([PID], [PID, None]),       # one arrives during it
+    ([PID], []),                # the job itself lets go
+    ([], [PID]),                # or takes the card
+])
+def test_a_holder_change_during_the_gpu_reading_gives_no_figures(
+        w, before, after):
+    e = one_gpu_sample(w, [before, after])
+    assert (e["gpu_n"], e["gpu_alone_n"]) == (1, 0)
+    assert [e[k] for k in ("util_avg", "util_peak", "vram_avg",
+                           "vram_peak")] == [None] * 4
+
+
+def test_holders_are_read_on_both_sides_of_the_gpu_reading(w):
+    order = []
+    rec = w.recorder(
+        holders=lambda: order.append("holders") or [],
+        gpus=lambda: order.append("gpus") or [dict(GPU)])
+    rec.open()
+    start(rec)
+    del order[:]
+    rec.sample()
+    assert order == ["holders", "gpus", "holders"]
+
+
+@pytest.mark.parametrize("holders", [
+    [RuntimeError("before"), [PID]], [[PID], RuntimeError("after")]])
+def test_a_failed_holders_call_credits_no_job(w, holders, caplog):
+    e = one_gpu_sample(w, holders)
+    assert (e["gpu_n"], e["gpu_alone_n"], e["util_avg"]) == (0, 0, None)
+    assert [r.levelno for r in caplog.records] == [logging.ERROR]
+
+
+def leftover(w):
+    """A previous process that stopped with the run "old" open."""
+    before = w.recorder()
+    before.open()
+    start(before, "old", 1)
+
+
+def block(w):
+    """Put a file where usage/ is, so nothing under it can be used."""
+    aside = w.root.with_name("aside")
+    w.root.rename(aside)
+    w.root.write_text("")
+
+    def unblock():
+        w.root.unlink()
+        aside.rename(w.root)
+
+    return unblock
+
+
+def outcomes(w):
+    return [(e["job"], e["outcome"]) for e in w.ends()]
+
+
+def test_a_failed_open_is_retried_by_sample(w, caplog):
+    leftover(w)
+    unblock = block(w)
+    (w.root.with_name("aside") / "box.json").unlink()
+    rec = w.recorder()
+    w.tick()
+    rec.open()
+    w.tick()
+    start(rec, "new")
+    started = w.t
+    w.tree = {PID: (15.0, 100)}
+    w.tick()
+    rec.sample()
+    unblock()
+    w.tick()
+    rec.sample()
+    assert w.json("box.json")["v"] == 1
+    starts = {r["job"]: r["t0"] for r in w.lines("runs.jsonl")
+              if r["ev"] == "start"}
+    assert starts == {"old": T0, "new": started}
+    assert outcomes(w) == [("old", "interrupted")]
+    assert [r["job"] for r in w.json("active.json")["runs"]] == ["new"]
+    rec.run_ended("new", "done", 0)
+    w.tick()
+    rec.sample()
+    assert outcomes(w) == [("old", "interrupted"), ("new", "done")]
+    assert w.ends()[-1]["n"] == 2
+    assert [r.levelno for r in caplog.records] == [logging.ERROR]
+
+
+def test_a_run_over_before_open_succeeds_is_still_recorded(w):
+    leftover(w)
+    unblock = block(w)
+    rec = w.recorder()
+    rec.open()
+    start(rec, "new")
+    rec.run_ended("new", "done", 0)
+    unblock()
+    rec.sample()
+    assert [(r["ev"], r["job"]) for r in w.lines("runs.jsonl")
+            if r["job"] == "new"] == [("start", "new"), ("end", "new")]
+    assert sorted(outcomes(w)) == [("new", "done"), ("old", "interrupted")]
+
+
+def test_a_start_before_the_retry_does_not_lose_the_leftovers(w):
+    leftover(w)
+    unblock = block(w)
+    rec = w.recorder()
+    rec.open()
+    unblock()
+    start(rec, "new")               # the disk is back, open not yet retried
+    rec.sample()
+    rec.sample()
+    assert outcomes(w) == [("old", "interrupted")]
+    assert [r["job"] for r in w.json("active.json")["runs"]] == ["new"]
+
+
+@pytest.mark.parametrize("failing", ["second append", "active.json"])
+def test_a_half_done_close_does_not_repeat_an_end_line(
+        w, monkeypatch, failing):
+    before = w.recorder()
+    before.open()
+    start(before, "a", 1)
+    start(before, "b", 2)
+    real_write, real_replace = os.write, os.replace
+    ends, broken = [], [True]
+
+    def write(fd, data):
+        if b'"ev":"end"' in data:
+            ends.append(1)
+            if failing == "second append" and len(ends) == 2 and broken:
+                raise OSError("disk full")
+        return real_write(fd, data)
+
+    def replace(src, dst):
+        if (failing == "active.json" and broken
+                and str(dst).endswith("active.json")):
+            raise OSError("disk full")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr("os.write", write)
+    monkeypatch.setattr("os.replace", replace)
+    rec = w.recorder()
+    rec.open()
+    broken.clear()
+    rec.sample()
+    rec.sample()
+    rec.open()
+    assert outcomes(w) == [("a", "interrupted"), ("b", "interrupted")]
+    assert w.json("active.json")["runs"] == []

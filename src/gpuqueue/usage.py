@@ -128,15 +128,20 @@ class Recorder:
         self._box_without_gpus: dict | None = None
         self._pruned: str | None = None
         self._failed = False
+        self._lines: list[dict] = []              # not yet in runs.jsonl
+        self._open_steps: list[Callable[[], None]] = []   # not yet done
+        self._leftovers_read = False
+        # While True, active.json still holds the previous process's runs.
+        self._keep_active = False
 
     def open(self) -> None:
-        """Make the directory, write box.json, close leftover runs."""
-        for step in (lambda: self.root.mkdir(parents=True, exist_ok=True),
-                     self._write_box, self._close_leftovers):
-            try:
-                step()
-            except Exception:
-                self._report()
+        """Make the directory, write box.json, close leftover runs.
+
+        `sample` retries whatever fails here."""
+        self._keep_active = not self._leftovers_read
+        self._open_steps = [self._mkdir, self._write_box,
+                            self._close_leftovers]
+        self._try_open()
 
     def run_started(self, job: str, project: str, lane: str,
                     pid: int) -> None:
@@ -145,10 +150,10 @@ class Recorder:
                 run = _Run(job, project, lane, pid,
                            self._clock(), self._mono())
                 self._runs[job] = run
-                _append(self.root / "runs.jsonl", {
+                self._lines.append({
                     "ev": "start", "run": run.id, "job": job,
                     "project": project, "lane": lane, "t0": run.t0})
-                self._write_active()
+                self._save()
         except Exception:
             self._report()
 
@@ -160,20 +165,35 @@ class Recorder:
                 if run is None:
                     return
                 t1 = self._clock() if at is None else at
-                _append(self.root / "runs.jsonl",
-                        {"ev": "end", **run.record(t1, outcome, exit_code)})
-                self._write_active()
+                self._lines.append(
+                    {"ev": "end", **run.record(t1, outcome, exit_code)})
+                self._save()
         except Exception:
             self._report()
 
     def sample(self) -> None:
         try:
-            self._sample()
-            self._failed = False
+            opened = self._try_open()
+            if self._sample() and opened:
+                self._failed = False
         except Exception:
             self._report()
 
-    def _sample(self) -> None:
+    def _try_open(self) -> bool:
+        """Do the steps of `open` still to be done. True when none are left."""
+        for step in list(self._open_steps):
+            try:
+                step()
+                self._open_steps.remove(step)
+            except Exception:
+                self._report()
+        return not self._open_steps
+
+    def _mkdir(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def _sample(self) -> bool:
+        """Take and write one reading. False if holders() failed."""
         with self._lock:
             runs = list(self._runs.values())
 
@@ -181,14 +201,20 @@ class Recorder:
         t, now = self._clock(), self._mono()
         machine = self._machine()
         trees = self._trees([r.pid for r in runs]) if runs else {}
+        # The holders on both sides of the GPU reading: one that came or
+        # went during it may be in the figures.
+        before = self._read_holders() if runs else []
         gpus = self._read_gpus()
-        holders = self._holders() if runs else []
+        after = self._read_holders() if runs else []
+        held = before is not None and after is not None
+        if not held:
+            before = after = []
 
         cpu = None
         if self._previous is not None and machine.cpu_s is not None:
-            before, then = self._previous
-            if before is not None and machine.cpu_s >= before and now > then:
-                cpu = (machine.cpu_s - before) / (now - then)
+            used_s, then = self._previous
+            if used_s is not None and machine.cpu_s >= used_s and now > then:
+                cpu = (machine.cpu_s - used_s) / (now - then)
         self._previous = (machine.cpu_s, now)
 
         if gpus is None:
@@ -211,10 +237,10 @@ class Recorder:
                 run.n += 1
                 run.cpu.add(used)
                 run.ram.add(rss)
-                if run.pid in holders:
+                if run.pid in before or run.pid in after:
                     run.gpu_n += 1
                     # A shared card's figures belong to no one job.
-                    if holders == [run.pid]:
+                    if before == after == [run.pid]:
                         run.gpu_alone_n += 1
                         if gpus:          # gpuq manages card 0 only
                             run.util.add(gpus[0]["util"])
@@ -223,13 +249,21 @@ class Recorder:
             _append(self.root / f"samples-{_day(t):%Y%m%d}.jsonl",
                     {"t": t, "cpu": cpu, "ram": machine.ram,
                      "gpu": readings, "jobs": jobs})
-            self._write_active()
+            self._save()
             if gpus and self._box_without_gpus is not None:
                 box = {**self._box_without_gpus, "gpus": _gpu_names(gpus)}
                 _replace(self.root / "box.json", box)
                 self._box_without_gpus = None
 
         self._prune(t)
+        return held
+
+    def _read_holders(self) -> list[int | None] | None:
+        try:
+            return self._holders()
+        except Exception:
+            self._report()
+            return None
 
     def _read_gpus(self) -> list[dict] | None:
         if self._no_gpu:
@@ -258,13 +292,36 @@ class Recorder:
     def _close_leftovers(self) -> None:
         """End the runs a previous runner left in active.json."""
         with self._lock:
-            active = _load(self.root / "active.json")
-            runs, t = active.get("runs"), active.get("t")
-            for run in runs if isinstance(runs, list) else []:
-                if isinstance(run, dict):
-                    _append(self.root / "runs.jsonl",
-                            {"ev": "end", **run, "t1": t,
-                             "outcome": "interrupted", "exit": None})
+            if not self._leftovers_read:
+                # Without the directory, "no active.json" proves nothing.
+                if not self.root.is_dir():
+                    raise OSError(f"{self.root} is not a directory")
+                try:
+                    active = json.loads(
+                        (self.root / "active.json").read_bytes())
+                except (FileNotFoundError, ValueError):
+                    active = {}          # none, or torn by a power cut
+                if not isinstance(active, dict):
+                    active = {}
+                runs, t = active.get("runs"), active.get("t")
+                self._lines += [
+                    {"ev": "end", **run, "t1": t,
+                     "outcome": "interrupted", "exit": None}
+                    for run in (runs if isinstance(runs, list) else [])
+                    if isinstance(run, dict)]
+                self._leftovers_read, self._keep_active = True, False
+            self._save()
+
+    def _save(self) -> None:
+        """Write the waiting lines, then active.json. Call with the lock.
+
+        A line that cannot be written stays for the next call, and
+        active.json is left alone until then, so that leftover runs are
+        not forgotten before their end lines are written."""
+        while self._lines:
+            _append(self.root / "runs.jsonl", self._lines[0])
+            del self._lines[0]
+        if not self._keep_active:
             self._write_active()
 
     def _write_active(self) -> None:
