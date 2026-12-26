@@ -170,6 +170,36 @@ commit_artifacts = true
 The runner owns its checkouts. Nothing else git-operates in them; that is the
 property which stops a shared box accumulating drifted working copies.
 
+## Usage records
+
+We record how busy the box is and what each job used, so that someone can
+see it afterwards. A sampler thread in the runner takes a reading every
+`usage_interval_s` seconds and writes to `$QUEUE_ROOT/usage/`:
+
+| File | Contents |
+|---|---|
+| `box.json` | The box's identity, core count, RAM and GPUs |
+| `samples-YYYYMMDD.jsonl` | One line per reading, for the box and each running job. One file per UTC day, deleted after `usage_keep_days` days |
+| `runs.jsonl` | A line when a run of a job starts, and one when it ends with its outcome and its average and peak use. Never deleted |
+| `active.json` | The figures so far of the runs in progress. A runner that starts and finds runs here records them as `interrupted` |
+
+RAM is in bytes, VRAM in MiB, CPU in cores and times in UTC epoch seconds. A
+figure we could not measure is `null`, never 0, because 0 would read as an
+idle machine.
+
+Recording must never stop, delay or fail a job, so the sampler takes neither
+the queue's locks nor the claim lock, and never touches the queue's files.
+It only reads the ledger records, to learn which jobs hold the card.
+The recorder's own lock is not held while it reads `/proc` or runs
+`nvidia-smi`, because those can take seconds and the main loop takes the
+same lock to report that a job started or ended.
+
+`nvidia-smi` gives utilisation and VRAM for the whole card, so we credit
+them to a job only for readings in which it was the only holder. A shared
+card's figures belong to no one job. Each run therefore carries two counts:
+`gpu_n`, the readings in which the job held the card, and `gpu_alone_n`,
+those in which it held it alone and which its GPU figures cover.
+
 ## Reaper
 
 Runs on every poll of the runner loop, because the state it recovers from —

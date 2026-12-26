@@ -5,7 +5,8 @@
 # box is an ssh-target edit plus a run of this script.
 #
 # Flags: --dry-run, --init supervisor|systemd|none (default: chosen from
-# what the box runs). See docs/deploying.md for the variables it honours.
+# what the box runs), --restart-running-jobs (restart the runner even though
+# that kills its running jobs). See docs/deploying.md for the variables.
 set -euo pipefail
 
 GPUQ_PREFIX="${GPUQ_PREFIX:-/workspace}"
@@ -40,6 +41,7 @@ PYTHON="${PYTHON:-python3}"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 DRY_RUN=0
+RESTART_RUNNING_JOBS=0
 # What keeps the runner alive: supervisor | systemd | none | auto.
 INIT=auto
 while [ $# -gt 0 ]; do
@@ -48,8 +50,9 @@ while [ $# -gt 0 ]; do
     --init)          INIT="${2:-}"; [ $# -lt 2 ] || shift ;;
     --init=*)        INIT="${1#--init=}" ;;
     --no-supervisor) INIT=none ;;      # the older spelling of --init none
+    --restart-running-jobs) RESTART_RUNNING_JOBS=1 ;;
     -h|--help)
-      sed -n '2,8p' "${BASH_SOURCE[0]}"; exit 0 ;;
+      sed -n '2,9p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "bootstrap: unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -88,6 +91,46 @@ say "init:        $INIT"
   say "           set PYTHON=/path/to/python3.11 if the box has another one"
   exit 1
 }
+
+# A restart kills every running job, so stop here, before anything is
+# installed or written. --init none and --dry-run restart nothing.
+if [ "$INIT" != none ] && [ "$DRY_RUN" -eq 0 ] && [ "$RESTART_RUNNING_JOBS" -eq 0 ]; then
+  running="$("$PYTHON" - "$QUEUE_ROOT/running" <<'PYEOF'
+import json
+import os
+import sys
+from pathlib import Path
+
+count = 0
+for path in Path(sys.argv[1]).glob("*.json"):
+    try:
+        pid = json.loads(path.read_bytes())["runner_pid"]
+        # 0 and below would name process groups.
+        if type(pid) is not int or pid <= 0:
+            continue
+    except Exception:
+        continue
+    try:
+        os.kill(pid, 0)  # signal 0 only asks whether the process exists
+    except PermissionError:
+        pass  # it exists and belongs to another user
+    except (ProcessLookupError, OverflowError):
+        continue
+    count += 1
+print(count)
+PYEOF
+)"
+  if [ "$running" -gt 0 ]; then
+    if [ "$running" -eq 1 ]; then
+      say "bootstrap: 1 job is running, and a restart would kill it."
+    else
+      say "bootstrap: $running jobs are running, and a restart would kill them."
+    fi
+    say "           The runner was not restarted. Wait until the queue is empty, or"
+    say "           run bootstrap.sh on the box with --restart-running-jobs."
+    exit 3
+  fi
+fi
 
 # No pip in $PYTHON: build a venv from it and install there. Common on
 # Debian and Ubuntu, where pip and ensurepip are both separate packages --

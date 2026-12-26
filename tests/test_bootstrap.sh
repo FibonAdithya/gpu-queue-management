@@ -171,6 +171,90 @@ else
     "! grep -q 'gpuq-runner.service' <<<'$out'"
 fi
 
+# -------------------------------------------- a restart over running jobs
+#
+# A restart kills every running job, so bootstrap refuses while one has a
+# live runner. The stand-in interpreter records pip calls instead of making
+# them: that shows whether bootstrap got as far as installing.
+cat > "$tmp/py-logpip" <<FAKE
+#!/bin/bash
+[ "\$1 \$2" = "-m pip" ] && { echo "\$*" >> '$tmp/pip.log'; exit 0; }
+exec '$(command -v "$PYTHON")' "\$@"
+FAKE
+chmod +x "$tmp/py-logpip"
+job() {   # $1 prefix, $2 job id, $3 file contents
+  mkdir -p "$1/queue/running"
+  printf '%s\n' "$3" > "$1/queue/running/$2.json"
+}
+boot() {  # $1 prefix, the rest are bootstrap's flags
+  local prefix="$1"; shift
+  PYTHON="$tmp/py-logpip" GPUQ_PREFIX="$prefix" GPUQ_SKILLS_DIR="$tmp/skills" \
+    bash "$repo/bootstrap.sh" "$@" >"$tmp/guard.out" 2>&1
+}
+
+job "$tmp/busy" j "{\"runner_pid\": $$}"
+: > "$tmp/systemctl.log"; rm -f "$tmp/pip.log"
+boot "$tmp/busy" --init systemd
+rc=$?
+check "a running job stops bootstrap with exit 3" "[ $rc -eq 3 ]"
+check "the refusal counts the job" "grep -q '1 job is running' '$tmp/guard.out'"
+# deploy.sh shows the last five lines of a bootstrap that did not finish.
+check "the refusal and its flag are in the lines deploy.sh shows" \
+  "tail -5 '$tmp/guard.out' | grep -q '1 job is running' &&
+   tail -5 '$tmp/guard.out' | grep -q -- '--restart-running-jobs'"
+check "the refusal comes before pip" "[ ! -e '$tmp/pip.log' ]"
+check "the refusal writes nothing" \
+  "[ ! -e '$tmp/busy/env.sh' ] && [ ! -e '$tmp/busy/gpuq.toml' ] && [ ! -e '$tmp/busy/queue/pending' ]"
+check "the refusal calls no service manager" "[ ! -s '$tmp/systemctl.log' ]"
+
+# The venv for a pip-less interpreter is an install too.
+cat > "$tmp/py-guard-nopip" <<FAKE
+#!/bin/bash
+[ "\$1 \$2" = "-c import pip" ] && exit 1
+exec '$tmp/py-logpip' "\$@"
+FAKE
+chmod +x "$tmp/py-guard-nopip"
+PYTHON="$tmp/py-guard-nopip" GPUQ_PREFIX="$tmp/busy" \
+  bash "$repo/bootstrap.sh" --init systemd >/dev/null 2>&1
+rc=$?
+check "the refusal comes before a venv is created" \
+  "[ $rc -eq 3 ] && [ ! -e '$tmp/busy/venv' ]"
+
+# pid 1 is another user's unless this runs as root; either way it is alive.
+job "$tmp/busy2" a "{\"runner_pid\": $$}"
+job "$tmp/busy2" b '{"runner_pid": 1}'
+boot "$tmp/busy2" --init systemd
+rc=$?
+check "two running jobs, one of another user's runner, are both counted" \
+  "[ $rc -eq 3 ] && grep -q '2 jobs are running' '$tmp/guard.out'"
+
+rm -f "$tmp/pip.log"
+boot "$tmp/busy" --init systemd --restart-running-jobs
+rc=$?
+check "--restart-running-jobs goes ahead" "[ $rc -eq 0 ] && [ -e '$tmp/pip.log' ]"
+
+# Nothing here names a live runner. 0 and -1 would name process groups.
+n=0
+for contents in '{"runner_pid": 999999999}' '{"runner_pid": null}' '{}' \
+    '{"runner_pid": 0}' '{"runner_pid": -1}' '{"runner_pid": "1"}' \
+    '{"runner_pid": 1.5}' '{"runner_pid": true}' \
+    '{"runner_pid": 99999999999999999999}' '[1]' 'not json' ''; do
+  n=$((n+1))
+  job "$tmp/idle$n" j "$contents"
+  boot "$tmp/idle$n" --init systemd
+  rc=$?
+  check "a running file holding '${contents//\"/}' does not block" "[ $rc -eq 0 ]"
+done
+
+rm -f "$tmp/busy/env.sh"
+boot "$tmp/busy" --dry-run --init systemd
+rc=$?
+check "a dry run restarts nothing, so it does not refuse" "[ $rc -eq 0 ]"
+boot "$tmp/busy" --init none
+rc=$?
+check "--init none restarts nothing, so it does not refuse" \
+  "[ $rc -eq 0 ] && [ -f '$tmp/busy/env.sh' ]"
+
 # ----------------------------------------------------- a box without pip
 #
 # Stand-in interpreters: the real one, except that the two imports
