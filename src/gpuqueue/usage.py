@@ -293,9 +293,6 @@ class Recorder:
         """End the runs a previous runner left in active.json."""
         with self._lock:
             if not self._leftovers_read:
-                # Without the directory, "no active.json" proves nothing.
-                if not self.root.is_dir():
-                    raise OSError(f"{self.root} is not a directory")
                 try:
                     active = json.loads(
                         (self.root / "active.json").read_bytes())

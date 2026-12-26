@@ -724,3 +724,16 @@ def test_a_half_done_close_does_not_repeat_an_end_line(
     rec.open()
     assert outcomes(w) == [("a", "interrupted"), ("b", "interrupted")]
     assert w.json("active.json")["runs"] == []
+
+
+def test_one_error_while_only_part_of_open_keeps_failing(w, caplog):
+    (w.root / "box.json").mkdir(parents=True)     # cannot be replaced
+    rec = w.recorder()
+    rec.open()
+    rec.sample()
+    rec.sample()
+    assert len(w.samples()) == 2
+    assert [r.levelno for r in caplog.records] == [logging.ERROR]
+    (w.root / "box.json").rmdir()
+    rec.sample()
+    assert w.json("box.json")["v"] == 1
