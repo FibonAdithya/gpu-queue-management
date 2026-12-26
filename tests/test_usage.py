@@ -184,7 +184,8 @@ def test_end_time_defaults_to_the_clock_and_zero_is_a_time(w):
     w.tick()
     rec.run_ended("a", "failed", 1)
     rec.run_ended("b", "stopped", None, at=0.0)
-    assert [e["t1"] for e in w.ends()] == [T0 + 15, 0.0]
+    # 0 is before the start, so it is raised to t0; "not given" would be T0 + 15.
+    assert [e["t1"] for e in w.ends()] == [T0 + 15, T0]
 
 
 def test_ending_an_unknown_job_writes_nothing(w, caplog):
@@ -914,3 +915,37 @@ def test_a_box_json_read_error_never_replaces_the_id(w, monkeypatch, caplog):
     rec.sample()
     after = w.json("box.json")
     assert (after["id"], after["host"]) == (before["id"], "renamed")
+
+
+def test_a_clock_stepped_back_does_not_end_a_run_before_it_started(w):
+    rec = w.recorder()
+    rec.open()
+    start(rec)
+    w.tick(-100)
+    rec.run_ended("j", "done", 0)
+
+    assert [(e["t0"], e["t1"]) for e in w.ends()] == [(T0, T0)]
+
+
+@pytest.mark.parametrize("t", [{}, {"t": None}, {"t": "soon"},
+                               {"t": float("nan")}, {"t": True}])
+@pytest.mark.parametrize("own, expected", [
+    ({"t1": T0 + 5}, T0 + 5), ({}, T0), ({"t1": None}, T0),
+    ({"t1": "x"}, T0), ({"t1": float("inf")}, T0), ({"t1": T0 - 5}, T0)])
+def test_a_leftover_without_a_usable_time_still_gets_an_end(w, t, own,
+                                                            expected):
+    w.root.mkdir(parents=True)
+    (w.root / "active.json").write_text(json.dumps(
+        {**t, "runs": [{"run": "j@1", "job": "j", "t0": T0, **own}]}))
+    w.recorder().open()
+
+    assert [e["t1"] for e in w.ends()] == [expected]
+
+
+def test_a_leftover_is_not_ended_before_it_started(w):
+    w.root.mkdir(parents=True)
+    (w.root / "active.json").write_text(json.dumps(
+        {"t": T0 - 100, "runs": [{"run": "j@1", "job": "j", "t0": T0}]}))
+    w.recorder().open()
+
+    assert [e["t1"] for e in w.ends()] == [T0]

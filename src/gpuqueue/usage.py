@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -58,6 +59,10 @@ def _append(path: Path, line: str) -> None:
             raise OSError(f"short write to {path}")
     finally:
         os.close(fd)
+
+
+def _is_time(value) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
 
 
 def _day(t: float) -> datetime:
@@ -196,7 +201,9 @@ class Recorder:
 
     def _queue_end(self, run: _Run, t1: float, outcome: str,
                    exit_code: int | None) -> None:
-        self._queue({"ev": "end", **run.record(t1, outcome, exit_code)})
+        # The clock may have stepped back since the start.
+        self._queue({"ev": "end",
+                     **run.record(max(t1, run.t0), outcome, exit_code)})
 
     def sample(self) -> None:
         try:
@@ -351,7 +358,12 @@ class Recorder:
                 runs, t = active.get("runs"), active.get("t")
                 for run in runs if isinstance(runs, list) else []:
                     if isinstance(run, dict):
-                        self._queue({"ev": "end", **run, "t1": t,
+                        t0 = run.get("t0")
+                        t1 = next((v for v in (t, run.get("t1"), t0)
+                                   if _is_time(v)), None)
+                        if _is_time(t0) and t1 is not None:
+                            t1 = max(t1, t0)
+                        self._queue({"ev": "end", **run, "t1": t1,
                                      "outcome": "interrupted", "exit": None})
                 self._leftovers_read, self._keep_active = True, False
             self._save()

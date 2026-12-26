@@ -283,6 +283,12 @@ mkdir -p "$tmp/broken"; echo '[queue' > "$tmp/broken/gpuq.toml"
 boot "$tmp/broken" --init systemd
 rc=$?
 check "a broken config with no running job does not refuse" "[ $rc -eq 0 ]"
+check "a broken config is reported in one line" \
+  "[ \$(grep -c 'checked only $tmp/broken/queue for running jobs' '$tmp/guard.out') -eq 1 ]"
+boot "$tmp/noconf" --init systemd
+rc=$?
+check "a config that does not exist yet is not reported" \
+  "[ $rc -eq 0 ] && ! grep -q 'for running jobs' '$tmp/guard.out'"
 job "$tmp/broken" j "{\"runner_pid\": $$}"
 boot "$tmp/broken" --init systemd
 rc=$?

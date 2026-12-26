@@ -174,7 +174,8 @@ property which stops a shared box accumulating drifted working copies.
 
 We record how busy the box is and what each job used, so that someone can
 see it afterwards. A sampler thread in the runner takes a reading every
-`usage_interval_s` seconds and writes to `$QUEUE_ROOT/usage/`:
+`usage_interval_s` seconds and writes to `usage/` under the queue root, `[queue].root` in
+the config:
 
 | File | Contents |
 |---|---|

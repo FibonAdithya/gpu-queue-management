@@ -105,12 +105,20 @@ from pathlib import Path
 queue_root, config, prefix = sys.argv[1:]
 roots = [queue_root]
 # The runner takes its root from the config, which a hand edit can move.
+settings = {}
 try:
     with open(config, "rb") as f:
-        # A relative root is relative to the runner's directory, the prefix.
-        roots.append(os.path.join(prefix, tomllib.load(f)["queue"]["root"]))
+        settings = tomllib.load(f)
+except FileNotFoundError:
+    pass  # not written yet
 except Exception:
-    pass  # no usable config: check QUEUE_ROOT alone
+    print(f"bootstrap: cannot read {config}; checked only {queue_root} "
+          "for running jobs.", file=sys.stderr)
+try:
+    # A relative root is relative to the runner's directory, the prefix.
+    roots.append(os.path.join(prefix, settings["queue"]["root"]))
+except Exception:
+    pass  # no root in it: check QUEUE_ROOT alone
 
 count = 0
 # A set of real paths, so that one directory is not counted twice.
