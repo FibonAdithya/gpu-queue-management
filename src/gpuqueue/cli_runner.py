@@ -10,6 +10,10 @@ from pathlib import Path
 from .claim import claim_dir
 from .config import load_config, default_config_path, ConfigError
 from .runner import Runner
+from .usage import Recorder, Sampler
+
+# A reading can wait 5 s on nvidia-smi; shutdown does not wait for longer.
+_SAMPLER_JOIN_S = 10.0
 
 
 def _warn_if_gpu_claim_disagrees(path: Path, cfg) -> None:
@@ -89,7 +93,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.once:
         runner.tick()
         return 0
-    runner.run_forever()
+    sampler = None
+    if cfg.usage_interval_s > 0:
+        recorder = Recorder(cfg.queue_root / "usage",
+                            keep_days=cfg.usage_keep_days,
+                            holders=runner.card_holders)
+        recorder.open()
+        runner.recorder = recorder
+        sampler = Sampler(recorder, cfg.usage_interval_s)
+        sampler.start()
+    try:
+        runner.run_forever()
+    finally:
+        if sampler is not None:
+            sampler.stop()
+            sampler.join(timeout=_SAMPLER_JOIN_S)
     logging.info("runner stopped")
     return 0
 

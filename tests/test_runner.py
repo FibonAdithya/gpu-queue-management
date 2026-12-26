@@ -9,6 +9,7 @@ from gpuqueue import runner as rn
 from gpuqueue.runner import Runner
 from gpuqueue.config import RunnerConfig, ProjectConfig
 from gpuqueue.spec import JobSpec
+from gpuqueue.usage import Recorder
 from gpuqueue.git_ops import git
 
 def _origin(tmp_path):
@@ -1822,3 +1823,173 @@ def test_job_dirs_os_error_fails_the_job_and_files_a_bug(env, filed, tmp_path):
     assert failed["error"].startswith("job directories:")
     assert not r.queue.work_dir("j1").exists()
     assert [c["phase"] for c in filed] == ["execute"]
+
+
+# --- usage recording --------------------------------------------------
+
+class _Calls(list):
+    """Stands in for the recorder: the calls made, and each end's `at`."""
+
+    def __init__(self):
+        super().__init__()
+        self.ats = []
+
+    def run_started(self, job, project, lane, pid):
+        self.append(("start", job, project, lane, pid))
+
+    def run_ended(self, job, outcome, exit_code, at=None):
+        self.append(("end", job, outcome, exit_code))
+        self.ats.append(at)
+
+
+def _recorded(r):
+    r.recorder = _Calls()
+    return r.recorder
+
+
+def test_recorder_sees_a_done_and_a_failed_job(env):
+    r, sha = env
+    calls = _recorded(r)
+    want = []
+    for job, cmd, outcome, code in (
+            ("j1", ["true"], "done", 0),
+            ("j2", ["sh", "-c", "exit 3"], "failed", 3)):
+        submit(r, sha, job, cmd)
+        assert r.admit() == [job]
+        want += [("start", job, "p", "cpu", r.active[job].running.pid),
+                 ("end", job, outcome, code)]
+        drain(r)
+    assert calls == want
+
+
+def test_a_missing_artifact_ends_as_failed(env):
+    r, sha = env
+    calls = _recorded(r)
+    submit(r, sha, "j1", ["true"], artifacts=["runs/never.json"])
+    drain(r)
+    assert calls[1:] == [("end", "j1", "failed", 0)]
+
+
+def test_the_end_time_is_when_the_job_exited(env, monkeypatch):
+    r, sha = env
+    calls = _recorded(r)
+    began = []
+
+    def slow(spec, project, workdir):
+        began.append(time.time())
+        time.sleep(0.5)
+
+    monkeypatch.setattr(r, "_collect_artifacts", slow)
+    submit(r, sha, "j1", ["true"])
+    before = time.time()
+    drain(r)
+    (at,) = calls.ats
+    assert before <= at <= began[0]
+
+
+def test_a_cotenant_requeue_ends_as_requeued(env, monkeypatch):
+    r, sha = env
+    calls = _recorded(r)
+    monkeypatch.setattr(r, "_hit_by_a_convicted_co_tenant",
+                        lambda spec, active, result: True)
+    submit(r, sha, "j1", ["false"])
+    r.admit()
+    _run_until_settled(r, "j1")
+    assert r.queue.find("j1")[0] == "pending"
+    assert calls[1:] == [("end", "j1", "requeued", 1)]
+    assert calls.ats[0] is not None
+
+
+def test_shutdown_ends_runs_as_stopped(env):
+    r, sha = env
+    calls = _recorded(r)
+    submit(r, sha, "j1", ["sleep", "30"])
+    r.admit()
+    r.shutdown()
+    assert calls[1:] == [("end", "j1", "stopped", None)]
+
+
+def test_a_failed_checkout_records_nothing(env, monkeypatch):
+    r, sha = env
+    calls = _recorded(r)
+
+    def boom(spec, project):
+        raise RuntimeError("no checkout")
+
+    with monkeypatch.context() as m:
+        m.setattr(r, "_prepare_workdir", boom)
+        submit(r, sha, "j1", ["true"])
+        drain(r)
+    submit(r, sha, "j2", ["definitely-not-a-real-binary"])
+    drain(r)
+    assert r.queue.find("j1")[0] == r.queue.find("j2")[0] == "failed"
+    assert calls == []
+
+
+def test_card_holders_reports_live_claims_and_is_empty_without_a_card(
+        env, monkeypatch):
+    from gpuqueue import ledger as lg
+    r, sha = env
+    r.cfg.gpu_vram_mb = 8188
+
+    def no_query():
+        raise AssertionError("card_holders must not ask for the card")
+
+    with monkeypatch.context() as m:
+        m.setattr(rn, "gpu_key", no_query)
+        assert r.card_holders() == []
+
+    calls = _recorded(r)
+    at_start = []
+    monkeypatch.setattr(calls, "run_started",
+                        lambda *a: at_start.append(r.card_holders()))
+    submit(r, sha, "g1", ["sleep", "30"], lane="gpu", vram_mb=512)
+    try:
+        assert r.admit() == ["g1"]
+        pid = r.active["g1"].running.pid
+        # The claim already names the job when the run starts.
+        assert at_start == [[pid]]
+        (record,) = lg.all_records(r.cfg.claim_dir)
+        lg.write_record(lg.Record(
+            path=record.path.with_name("gone.json"), pid=4000000,
+            usage_pid=4000001, vram_mb=1, owner="gone", cmd=[],
+            started_at="", key="test-uuid"))
+        assert r.card_holders() == [pid]
+        r.cfg.claim_dir = None          # resolved from $GPU_CLAIM_DIR
+        assert r.card_holders() == [pid]
+    finally:
+        r.shutdown()
+
+
+def _usage_lines(r):
+    path = r.queue.root / "usage" / "runs.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_a_real_recorder_writes_the_start_and_end_of_a_job(env):
+    r, sha = env
+    rec = Recorder(r.queue.root / "usage", gpus=lambda: [])
+    rec.open()
+    r.recorder = rec
+    submit(r, sha, "j1", ["sh", "-c", "sleep 0.2"])
+    drain(r)
+    start, end = _usage_lines(r)
+    assert [start[k] for k in ("ev", "job", "project", "lane")] == \
+        ["start", "j1", "p", "cpu"]
+    assert end["ev"] == "end" and end["run"] == start["run"]
+    assert (end["outcome"], end["exit"]) == ("done", 0)
+    assert end["t1"] - end["t0"] >= 0.2
+
+
+def test_an_unwritable_usage_directory_does_not_touch_the_job(env, caplog):
+    r, sha = env
+    (r.queue.root / "usage").write_text("a file, so no directory")
+    rec = Recorder(r.queue.root / "usage", gpus=lambda: [])
+    r.recorder = rec
+    with caplog.at_level(logging.ERROR):
+        rec.open()
+        submit(r, sha, "j1", ["true"])
+        drain(r)
+    assert r.queue.find("j1")[0] == "done"
+    assert [m.getMessage() for m in caplog.records] == \
+        ["usage recording failed"]

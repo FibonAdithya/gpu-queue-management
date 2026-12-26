@@ -354,3 +354,26 @@ def test_claim_dir_setting_defaults_to_the_deployed_config(tmp_path,
     p = _write(tmp_path, '[queue]\nroot = "/q"\nclaim_dir = "/somewhere"\n')
     monkeypatch.setenv("GPUQ_CONFIG", str(p))
     assert claim_dir_setting() == Path("/somewhere")
+
+
+def test_usage_defaults_and_values(tmp_path):
+    cfg = load_config(_write(tmp_path, '[queue]\nroot="/q"\n'))
+    assert (cfg.usage_interval_s, cfg.usage_keep_days) == (15.0, 14)
+    cfg = load_config(_write(
+        tmp_path,
+        '[queue]\nroot="/q"\nusage_interval_s=0\nusage_keep_days=3\n'))
+    assert (cfg.usage_interval_s, cfg.usage_keep_days) == (0.0, 3)
+    assert isinstance(cfg.usage_interval_s, float)
+
+
+@pytest.mark.parametrize("key, value", [
+    ("usage_interval_s", "-1"),
+    ("usage_interval_s", '"nan"'),
+    ("usage_interval_s", "inf"),    # Event.wait(inf) raises in the thread
+    ("usage_interval_s", '"soon"'),
+    ("usage_keep_days", "0"),
+    ("usage_keep_days", '"many"'),
+])
+def test_usage_rejects_bad_values(tmp_path, key, value):
+    with pytest.raises(ConfigError, match=key):
+        load_config(_write(tmp_path, f'[queue]\nroot="/q"\n{key}={value}\n'))

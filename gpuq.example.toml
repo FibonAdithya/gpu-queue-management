@@ -32,6 +32,11 @@ orphan_cuda_interval_s = 60.0
 # not inherit the daemon's environment, so that disagreement is the common
 # one and it has no other symptom.
 claim_dir = "/workspace/lock/gpu"
+# What the box and each job used is recorded under <root>/usage, one reading
+# every usage_interval_s seconds. 0 turns it off. Readings older than
+# usage_keep_days days are deleted; the list of runs is kept.
+usage_interval_s = 15
+usage_keep_days = 14
 
 # One block per project the runner serves. Delete this example and add yours.
 # Until you do, bootstrap.sh will report that it cannot clone it — expected,
