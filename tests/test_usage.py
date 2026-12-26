@@ -1,0 +1,552 @@
+import json
+import logging
+import threading
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from gpuqueue.usage import NullRecorder, Recorder, Sampler
+from gpuqueue.usage_read import Machine
+
+T0 = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc).timestamp()
+PID = 4242
+GPU = {"uuid": "GPU-a", "name": "RTX", "vram_mb": 24000, "util": 50.0,
+       "vram": 1000}
+END_KEYS = ["ev", "run", "job", "project", "lane", "t0", "t1", "outcome",
+            "exit", "n", "cpu_avg", "cpu_peak", "ram_avg", "ram_peak",
+            "gpu_n", "gpu_alone_n", "util_avg", "util_peak", "vram_avg",
+            "vram_peak"]
+
+
+class World:
+    """Fake clocks and readers; a test sets the fields between samples."""
+
+    def __init__(self, root):
+        self.root = root
+        self.t, self.m = T0, 0.0
+        self.cpu_s, self.ram = 100.0, 5000
+        self.tree = {}
+        self.gpu_list = [dict(GPU)]
+        self.holding = []
+        self.gpu_calls = 0
+
+    def gpus(self):
+        self.gpu_calls += 1
+        return self.gpu_list
+
+    def recorder(self, **over):
+        kw = dict(holders=lambda: list(self.holding),
+                  clock=lambda: self.t, mono=lambda: self.m,
+                  machine=lambda: Machine(self.cpu_s, 8.0, self.ram, 64000),
+                  trees=lambda pids: {p: self.tree[p] for p in pids
+                                      if p in self.tree},
+                  gpus=self.gpus)
+        kw.update(over)
+        return Recorder(self.root, **kw)
+
+    def tick(self, seconds=15.0):
+        self.t += seconds
+        self.m += seconds
+
+    def lines(self, name):
+        path = self.root / name
+        if not path.exists():
+            return []
+        return [json.loads(x) for x in path.read_text().splitlines()]
+
+    def samples(self):
+        return [s for p in sorted(self.root.glob("samples-*.jsonl"))
+                for s in self.lines(p.name)]
+
+    def ends(self):
+        return [r for r in self.lines("runs.jsonl") if r["ev"] == "end"]
+
+    def json(self, name):
+        return json.loads((self.root / name).read_text())
+
+
+@pytest.fixture
+def w(tmp_path):
+    return World(tmp_path / "queue" / "usage")
+
+
+def start(rec, job="j", pid=PID):
+    rec.run_started(job, "proj", "gpu", pid)
+
+
+def test_construction_does_no_io(w):
+    w.recorder()
+    assert not w.root.parent.exists()
+    assert w.gpu_calls == 0
+
+
+def test_open_writes_box_json(w, monkeypatch):
+    monkeypatch.setattr("socket.gethostname", lambda: "box1")
+    w.recorder().open()
+    box = w.json("box.json")
+    assert len(box.pop("id")) == 32
+    assert box == {"v": 1, "host": "box1", "cores": 8.0, "ram": 64000,
+                   "gpus": [{"uuid": "GPU-a", "name": "RTX",
+                             "vram_mb": 24000}]}
+    assert not list(w.root.glob("*.part"))
+
+
+def test_gpus_unknown_at_open_are_filled_in_by_a_later_sample(w):
+    w.gpu_list = None
+    rec = w.recorder()
+    rec.open()
+    before = w.json("box.json")
+    assert before["gpus"] == []
+    w.gpu_list = [dict(GPU)]
+    rec.sample()
+    after = w.json("box.json")
+    assert after["gpus"] == [{"uuid": "GPU-a", "name": "RTX",
+                              "vram_mb": 24000}]
+    assert after["id"] == before["id"]
+
+
+def test_sample_line_format(w):
+    rec = w.recorder()
+    rec.open()
+    start(rec)
+    w.tree = {PID: (30.0, 700)}
+    w.tick()
+    rec.sample()
+    assert w.samples() == [{
+        "t": T0 + 15, "cpu": None, "ram": 5000,
+        "gpu": [{"util": 50.0, "vram": 1000}],
+        "jobs": [{"run": f"j@{int(T0 * 1000)}", "cpu": 2.0, "ram": 700}]}]
+    assert (w.root / "samples-20260310.jsonl").exists()
+
+
+def test_a_failed_gpu_reading_is_null_not_absent_or_zero(w):
+    rec = w.recorder()
+    rec.open()
+    w.gpu_list = None
+    rec.sample()
+    assert w.samples()[0]["gpu"] == [{"util": None, "vram": None}]
+
+
+def test_first_sample_has_no_machine_cpu_then_uses_the_interval(w):
+    rec = w.recorder()
+    rec.open()
+    rec.sample()
+    w.cpu_s, w.m, w.t = 130.0, 15.0, w.t - 3600
+    rec.sample()
+    cpu = [s["cpu"] for s in w.lines("samples-20260310.jsonl")]
+    assert cpu == [None, 2.0]
+
+
+def test_counter_going_backwards_is_null_for_the_machine_and_zero_for_a_job(w):
+    rec = w.recorder()
+    rec.open()
+    start(rec)
+    w.tree = {PID: (30.0, 1)}
+    w.tick()
+    rec.sample()
+    w.cpu_s, w.tree = 50.0, {PID: (10.0, 1)}
+    w.tick()
+    rec.sample()
+    last = w.samples()[-1]
+    assert last["cpu"] is None
+    assert last["jobs"][0]["cpu"] == 0
+
+
+def test_run_summary(w):
+    rec = w.recorder()
+    rec.open()
+    start(rec)
+    for cpu_s, rss in ((15.0, 100), (60.0, 300)):
+        w.tree = {PID: (cpu_s, rss)}
+        w.tick()
+        rec.sample()
+    rec.run_ended("j", "done", 0, at=T0 + 40)
+    e, = w.ends()
+    assert list(e) == END_KEYS
+    assert (e["n"], e["cpu_avg"], e["cpu_peak"], e["ram_avg"],
+            e["ram_peak"]) == (2, 2.0, 3.0, 200, 300)
+    assert (e["t1"], e["outcome"], e["exit"]) == (T0 + 40, "done", 0)
+    assert (e["run"], e["job"], e["project"], e["lane"], e["t0"]) == (
+        f"j@{int(T0 * 1000)}", "j", "proj", "gpu", T0)
+    assert w.lines("runs.jsonl")[0] == {
+        "ev": "start", "run": f"j@{int(T0 * 1000)}", "job": "j",
+        "project": "proj", "lane": "gpu", "t0": T0}
+
+
+def test_end_time_defaults_to_the_clock_and_zero_is_a_time(w):
+    rec = w.recorder()
+    rec.open()
+    start(rec, "a")
+    start(rec, "b", PID + 1)
+    w.tick()
+    rec.run_ended("a", "failed", 1)
+    rec.run_ended("b", "stopped", None, at=0.0)
+    assert [e["t1"] for e in w.ends()] == [T0 + 15, 0.0]
+
+
+def test_ending_an_unknown_job_writes_nothing(w, caplog):
+    rec = w.recorder()
+    rec.open()
+    rec.run_ended("nope", "done", 0)
+    assert w.lines("runs.jsonl") == []
+    assert not caplog.records
+
+
+def test_gpu_credit_only_when_alone(w):
+    rec = w.recorder()
+    rec.open()
+    start(rec)
+    w.tree = {PID: (1.0, 1)}
+    for holding, util, vram in (([PID], 80.0, 500), ([PID, None], 90.0, 900),
+                                ([999], 100.0, 950)):
+        w.holding = holding
+        w.gpu_list = [dict(GPU, util=util, vram=vram),
+                      dict(GPU, util=1.0, vram=9999)]
+        w.tick()
+        rec.sample()
+    rec.run_ended("j", "done", 0)
+    e, = w.ends()
+    assert (e["gpu_n"], e["gpu_alone_n"], e["util_avg"],
+            e["vram_peak"]) == (2, 1, 80.0, 500)
+    assert (e["util_peak"], e["vram_avg"]) == (80.0, 500)
+
+
+def test_gpu_averages_skip_missing_values(w):
+    rec = w.recorder()
+    rec.open()
+    start(rec)
+    w.tree, w.holding = {PID: (1.0, 1)}, [PID]
+    for util, vram in ((None, 100), (60.0, 300)):
+        w.gpu_list = [dict(GPU, util=util, vram=vram)]
+        w.tick()
+        rec.sample()
+    rec.run_ended("j", "done", 0)
+    e, = w.ends()
+    assert (e["gpu_alone_n"], e["util_avg"], e["util_peak"], e["vram_avg"],
+            e["vram_peak"]) == (2, 60.0, 60.0, 200, 300)
+
+
+def test_cpu_job_beside_a_gpu_job_has_no_gpu_figures(w):
+    rec = w.recorder()
+    rec.open()
+    start(rec, "cpu", PID)
+    w.tree, w.holding = {PID: (1.0, 1)}, [PID + 1]
+    w.tick()
+    rec.sample()
+    rec.run_ended("cpu", "done", 0)
+    e, = w.ends()
+    assert (e["gpu_n"], e["gpu_alone_n"], e["util_avg"]) == (0, 0, None)
+
+
+def test_short_run_has_zero_samples_and_null_usage(w):
+    rec = w.recorder()
+    rec.open()
+    start(rec)
+    rec.run_ended("j", "done", 0)
+    e, = w.ends()
+    assert e["n"] == 0
+    assert [e[k] for k in ("cpu_avg", "cpu_peak", "ram_avg", "ram_peak",
+                           "util_avg", "util_peak", "vram_avg",
+                           "vram_peak")] == [None] * 8
+
+
+def test_dead_job_pid_is_not_counted_as_a_sample(w):
+    rec = w.recorder()
+    rec.open()
+    start(rec)
+    w.tree, w.holding = {PID: (15.0, 100)}, [PID]
+    w.tick()
+    rec.sample()
+    w.tree = {}
+    w.tick()
+    rec.sample()
+    assert w.samples()[-1]["jobs"] == []
+    rec.run_ended("j", "done", 0)
+    e, = w.ends()
+    assert (e["n"], e["gpu_n"], e["cpu_avg"]) == (1, 1, 1.0)
+
+
+def test_active_json_tracks_open_runs_from_the_start(w):
+    rec = w.recorder()
+    rec.open()
+    assert w.json("active.json")["runs"] == []
+    start(rec)
+    active = w.json("active.json")
+    assert active["t"] == T0
+    run, = active["runs"]
+    assert list(run) == END_KEYS[1:]
+    assert (run["t1"], run["n"], run["outcome"], run["exit"]) == (
+        T0, 0, None, None)
+    w.tree = {PID: (15.0, 100)}
+    w.tick()
+    rec.sample()
+    run, = w.json("active.json")["runs"]
+    assert (run["t1"], run["n"], run["cpu_avg"]) == (T0 + 15, 1, 1.0)
+    rec.run_ended("j", "done", 0)
+    assert w.json("active.json")["runs"] == []
+
+
+def test_leftover_runs_are_closed_as_interrupted_once(w):
+    old = w.recorder()
+    old.open()
+    start(old)
+    w.tree = {PID: (15.0, 100)}
+    w.tick()
+    old.sample()
+    w.tick()
+    start(old, "k", PID + 1)          # rewrites active.json at T0 + 30
+    w.tick(1000)
+    new = w.recorder()
+    new.open()
+    new.open()
+    ends = w.ends()
+    assert [(e["job"], e["outcome"], e["exit"], e["t1"], e["n"])
+            for e in ends] == [("j", "interrupted", None, T0 + 30, 1),
+                               ("k", "interrupted", None, T0 + 30, 0)]
+    assert list(ends[0]) == END_KEYS
+    assert w.json("active.json")["runs"] == []
+
+
+def test_requeued_job_gives_two_run_ids(w):
+    rec = w.recorder()
+    rec.open()
+    start(rec)
+    rec.run_ended("j", "requeued", None)
+    w.tick()
+    start(rec)
+    rec.run_ended("j", "done", 0)
+    assert [e["run"] for e in w.ends()] == [
+        f"j@{int(T0 * 1000)}", f"j@{int((T0 + 15) * 1000)}"]
+
+
+def test_box_id_is_kept_across_restarts_and_replaced_when_unreadable(w):
+    w.recorder().open()
+    first = w.json("box.json")["id"]
+    w.recorder().open()
+    assert w.json("box.json")["id"] == first
+    for garbage in (b'{"v":1,"id":"ab', b"\xff\x00", b"[1]", b'{"id":7}'):
+        (w.root / "box.json").write_bytes(garbage)
+        w.recorder().open()
+        new = w.json("box.json")["id"]
+        assert len(new) == 32 and new != first
+
+
+@pytest.mark.parametrize("garbage", [
+    b'{"t":1,"runs":[{"ru', b"\xff", b"[]", b'{"t":1,"runs":[5]}'])
+def test_garbage_active_json_is_replaced_without_an_error(w, garbage, caplog):
+    w.root.mkdir(parents=True)
+    (w.root / "active.json").write_bytes(garbage)
+    w.recorder().open()
+    assert w.json("active.json")["runs"] == []
+    assert w.ends() == []
+    assert not caplog.records
+
+
+def test_a_torn_last_line_is_ended_before_appending(w):
+    rec = w.recorder()
+    rec.open()
+    (w.root / "runs.jsonl").write_text('{"ev":"sta')
+    start(rec)
+    torn, line = (w.root / "runs.jsonl").read_text().splitlines()
+    assert torn == '{"ev":"sta'
+    assert json.loads(line)["ev"] == "start"
+
+
+def test_old_samples_are_pruned_and_nothing_else(w):
+    w.root.mkdir(parents=True)
+    today = datetime.fromtimestamp(T0, timezone.utc)
+
+    def name(age):
+        return f"samples-{today - timedelta(days=age):%Y%m%d}.jsonl"
+
+    keep = [name(14), "samples-notes.jsonl", "runs.jsonl", "keep.txt"]
+    for n in [name(15), *keep]:
+        (w.root / n).write_text("")
+    rec = w.recorder(keep_days=14)
+    rec.sample()
+    assert not (w.root / name(15)).exists()
+    assert all((w.root / n).exists() for n in keep)
+    # once a day only
+    (w.root / name(20)).write_text("")
+    w.tick()
+    rec.sample()
+    assert (w.root / name(20)).exists()
+    w.tick(86400)
+    rec.sample()
+    assert not (w.root / name(20)).exists()
+    assert not (w.root / name(14)).exists()
+
+
+@pytest.mark.parametrize("answer, calls", [([], 1), (None, 4)])
+def test_no_binary_is_asked_once_but_a_failure_is_retried(w, answer, calls):
+    w.gpu_list = answer
+    rec = w.recorder()
+    rec.open()
+    for _ in range(3):
+        w.tick()
+        rec.sample()
+    assert w.gpu_calls == calls
+    assert [s["gpu"] for s in w.samples()] == [[]] * 3
+
+
+def test_nothing_raises_on_an_unwritable_root(tmp_path, caplog):
+    (tmp_path / "file").write_text("")
+    w = World(tmp_path / "file" / "usage")
+    rec = w.recorder()
+    rec.open()
+    start(rec)
+    w.tree = {PID: (1.0, 1)}
+    rec.sample()
+    rec.run_ended("j", "done", 0)
+    rec.sample()
+    assert [r.levelno for r in caplog.records] == [logging.ERROR]
+
+
+def test_an_error_is_logged_again_after_a_whole_sample_succeeds(w, caplog):
+    broken = []
+
+    def machine():
+        if broken:
+            raise RuntimeError(broken[0])
+        return Machine(1.0, 8.0, 1, 2)
+
+    rec = w.recorder(machine=machine)
+    rec.open()
+    broken.append("first")
+    rec.sample()
+    broken[0] = "second"
+    rec.sample()
+    assert len(caplog.records) == 1
+    broken.clear()
+    rec.sample()
+    broken.append("third")
+    rec.sample()
+    assert len(caplog.records) == 2
+
+
+def test_a_raising_holders_or_clock_does_not_escape(w):
+    def boom():
+        raise RuntimeError("boom")
+
+    rec = w.recorder(holders=boom)
+    rec.open()
+    start(rec)
+    rec.sample()
+    broken = w.recorder(clock=boom, mono=boom)
+    broken.open()
+    start(broken)
+    broken.run_ended("j", "done", 0)
+    broken.sample()
+
+
+def test_a_raising_reader_does_not_end_the_thread(w):
+    worked = threading.Event()
+    calls = []
+
+    def machine():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("boom")
+        if len(calls) > 2:
+            worked.set()          # so at least one sample was written
+        return Machine(1.0, 8.0, 1, 2)
+
+    sampler = Sampler(w.recorder(machine=machine), 0.01)
+    w.root.mkdir(parents=True)
+    assert sampler.daemon
+    sampler.start()
+    try:
+        assert worked.wait(5)
+        assert sampler.is_alive()
+    finally:
+        sampler.stop()
+        sampler.join(5)
+    assert not sampler.is_alive()
+    assert w.samples()
+
+
+def test_stop_interrupts_the_wait_between_samples(w):
+    sampled = threading.Event()
+
+    class Once:
+        def sample(self):
+            sampled.set()
+
+    sampler = Sampler(Once(), 3600)
+    sampler.start()
+    assert sampled.wait(5)
+    sampler.stop()
+    sampler.join(5)
+    assert not sampler.is_alive()
+
+
+def in_thread(fn):
+    t = threading.Thread(target=fn, daemon=True)
+    t.start()
+    return t
+
+
+def returns_within_a_second(fn):
+    t = in_thread(fn)
+    t.join(1)
+    return not t.is_alive()
+
+
+@pytest.mark.parametrize("slow", ["machine", "trees", "gpus", "holders"])
+def test_run_started_does_not_wait_for_a_slow_reader(w, slow):
+    entered, release = threading.Event(), threading.Event()
+    armed = []
+    answers = {"machine": Machine(1.0, 8.0, 1, 2), "trees": {},
+               "gpus": [dict(GPU)], "holders": []}
+
+    def reader(*_):
+        if armed:
+            entered.set()
+            release.wait(10)
+        return answers[slow]
+
+    rec = w.recorder(**{slow: reader})
+    rec.open()
+    start(rec, "a")
+    armed.append(1)
+    sampling = in_thread(rec.sample)
+    try:
+        assert entered.wait(5)
+        assert returns_within_a_second(lambda: start(rec, "b", PID + 1))
+        assert returns_within_a_second(
+            lambda: rec.run_ended("b", "done", 0))
+    finally:
+        release.set()
+        sampling.join(5)
+
+
+@pytest.mark.parametrize("requeued", [False, True])
+def test_a_run_ended_during_a_reading_gains_nothing(w, requeued):
+    def gpus():
+        if w.holding:
+            w.holding = []
+            rec.run_ended("j", "requeued" if requeued else "done", None)
+            if requeued:
+                w.t += 1
+                start(rec, "j", PID + 1)
+        return [dict(GPU)]
+
+    rec = w.recorder(gpus=gpus, holders=lambda: [PID])
+    rec.open()
+    start(rec)
+    w.tree = {PID: (15.0, 100)}
+    w.holding = [PID]
+    w.tick()
+    assert returns_within_a_second(rec.sample)
+    assert w.samples()[0]["jobs"] == []
+    runs = w.json("active.json")["runs"]
+    assert [r["n"] for r in runs] == ([0] if requeued else [])
+    assert w.ends()[0]["n"] == 0
+
+
+def test_null_recorder_does_nothing():
+    rec = NullRecorder()
+    rec.run_started("j", "p", "gpu", 1)
+    rec.run_ended("j", "done", 0, at=1.0)
+    rec.run_ended("j", "done", None)
+    rec.sample()
