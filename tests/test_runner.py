@@ -1993,3 +1993,70 @@ def test_an_unwritable_usage_directory_does_not_touch_the_job(env, caplog):
     assert r.queue.find("j1")[0] == "done"
     assert [m.getMessage() for m in caplog.records] == \
         ["usage recording failed"]
+
+
+@pytest.mark.parametrize("requeue, state", [(False, "failed"),
+                                            (True, "pending")])
+def test_the_run_ends_after_the_queue_records_the_job(
+        env, monkeypatch, requeue, state):
+    r, sha = env
+    calls = _recorded(r)
+    seen = []
+    monkeypatch.setattr(calls, "run_ended",
+                        lambda *a, **kw: seen.append(r.queue.find("j1")[0]))
+    monkeypatch.setattr(r, "_hit_by_a_convicted_co_tenant",
+                        lambda spec, active, result: requeue)
+    submit(r, sha, "j1", ["false"])
+    r.admit()
+    _run_until_settled(r, "j1")
+    assert seen == [state]
+
+
+def test_shutdown_frees_the_card_before_ending_the_run(env, monkeypatch):
+    r, sha = env
+    r.cfg.gpu_vram_mb = 8188
+    calls = _recorded(r)
+    real_release, released = r._release_card, []
+
+    def slow_release(active):
+        released.append(time.time())
+        time.sleep(0.3)
+        real_release(active)
+
+    claims = []
+    real_end = calls.run_ended
+
+    def end(*a, **kw):
+        claims.append(list(r.cfg.claim_dir.glob("*.lock.d/*.json")))
+        real_end(*a, **kw)
+
+    monkeypatch.setattr(r, "_release_card", slow_release)
+    monkeypatch.setattr(calls, "run_ended", end)
+    submit(r, sha, "g1", ["sleep", "30"], lane="gpu", vram_mb=512)
+    assert r.admit() == ["g1"]
+    before = time.time()
+    r.shutdown()
+    assert claims == [[]]
+    # The end time is when the job was killed, not when the card came free.
+    assert before <= calls.ats[0] <= released[0]
+
+
+@pytest.mark.parametrize("broken", ["kill_job", "_release_card"])
+def test_shutdown_ends_the_run_when_a_step_raises(env, monkeypatch, broken):
+    r, sha = env
+    calls = _recorded(r)
+    submit(r, sha, "j1", ["sleep", "30"])
+    r.admit()
+    running = r.active["j1"].running
+    real_kill = rn.kill_job
+
+    def boom(*a):
+        raise OSError("boom")
+
+    with monkeypatch.context() as m:
+        m.setattr(rn if broken == "kill_job" else r, broken, boom)
+        try:
+            r.shutdown()
+        finally:
+            real_kill(running)
+    assert calls[1:] == [("end", "j1", "stopped", None)]

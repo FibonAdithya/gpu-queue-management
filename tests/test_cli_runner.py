@@ -186,7 +186,7 @@ def test_sampler_starts_after_open_and_stops_with_the_runner(
     assert usage_stubs["recorder"].args == (
         tmp_path / "q" / "usage", 3, runner.card_holders)
     assert usage_stubs["sampler"] == (usage_stubs["recorder"], 7.0)
-    assert usage_stubs["timeout"] is not None
+    assert usage_stubs["timeout"] <= 6
 
 
 @pytest.mark.parametrize("args, extra", [
@@ -200,3 +200,47 @@ def test_once_and_interval_zero_start_no_sampler(
     assert usage_stubs == {}
     assert _StubRunner.last.recorder is None
     assert _StubRunner.last.events == ([] if args else ["run"])
+
+
+def test_a_sampler_that_cannot_start_does_not_stop_the_runner(
+        tmp_path, monkeypatch, usage_stubs, caplog):
+    def no_thread(self):
+        raise RuntimeError("can't start new thread")
+
+    # No join either: joining a thread that never started raises.
+    monkeypatch.setattr(cli_runner.Sampler, "start", no_thread)
+    _usage_config(tmp_path, monkeypatch)
+    with caplog.at_level(logging.ERROR):
+        assert cli_runner.main([]) == 0
+    runner = _StubRunner.last
+    assert runner.events == ["open", "run"]
+    # Run starts and ends are still recorded.
+    assert runner.recorder is usage_stubs["recorder"]
+    assert [r.levelno for r in caplog.records] == [logging.ERROR]
+
+
+def test_a_recorder_that_cannot_be_built_does_not_stop_the_runner(
+        tmp_path, monkeypatch, usage_stubs, caplog):
+    def broken(*args, **kwargs):
+        raise OSError("no recorder")
+
+    monkeypatch.setattr(cli_runner, "Recorder", broken)
+    _usage_config(tmp_path, monkeypatch)
+    with caplog.at_level(logging.ERROR):
+        assert cli_runner.main([]) == 0
+    assert _StubRunner.last.events == ["run"]
+    assert _StubRunner.last.recorder is None
+    assert usage_stubs == {}
+    assert [r.levelno for r in caplog.records] == [logging.ERROR]
+
+
+def test_a_crashing_runner_still_stops_the_sampler(
+        tmp_path, monkeypatch, usage_stubs):
+    def crash(self):
+        raise KeyError("boom")
+
+    monkeypatch.setattr(_StubRunner, "run_forever", crash)
+    _usage_config(tmp_path, monkeypatch)
+    with pytest.raises(KeyError, match="boom"):
+        cli_runner.main([])
+    assert _StubRunner.last.events == ["open", "start", "stop", "join"]

@@ -138,12 +138,14 @@ def _usage_settings(queue: dict) -> tuple[float, int]:
         interval = float(queue.get("usage_interval_s", 15.0))
     except (TypeError, ValueError):
         interval = math.nan
-    # Not inf either: the sampler thread cannot wait that long.
-    if not (math.isfinite(interval) and interval >= 0):
-        raise ConfigError("[queue].usage_interval_s must be a number >= 0")
+    # A day at most: Event.wait raises on inf or a huge number, which would
+    # end the sampler thread. nan fails both comparisons.
+    if not 0 <= interval <= 86400:
+        raise ConfigError(
+            "[queue].usage_interval_s must be a number from 0 to 86400")
     try:
         keep_days = int(queue.get("usage_keep_days", 14))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):     # int(inf) overflows
         keep_days = 0
     if keep_days < 1:
         raise ConfigError("[queue].usage_keep_days must be a number >= 1")

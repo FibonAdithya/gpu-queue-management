@@ -12,8 +12,8 @@ from .config import load_config, default_config_path, ConfigError
 from .runner import Runner
 from .usage import Recorder, Sampler
 
-# A reading can wait 5 s on nvidia-smi; shutdown does not wait for longer.
-_SAMPLER_JOIN_S = 10.0
+# Covers one 5 s nvidia-smi query, inside the 30 s allowed to stop.
+_SAMPLER_JOIN_S = 6.0
 
 
 def _warn_if_gpu_claim_disagrees(path: Path, cfg) -> None:
@@ -95,13 +95,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     sampler = None
     if cfg.usage_interval_s > 0:
-        recorder = Recorder(cfg.queue_root / "usage",
-                            keep_days=cfg.usage_keep_days,
-                            holders=runner.card_holders)
-        recorder.open()
-        runner.recorder = recorder
-        sampler = Sampler(recorder, cfg.usage_interval_s)
-        sampler.start()
+        # Optional: whatever fails here, the jobs still run.
+        try:
+            recorder = Recorder(cfg.queue_root / "usage",
+                                keep_days=cfg.usage_keep_days,
+                                holders=runner.card_holders)
+            recorder.open()
+            runner.recorder = recorder
+            thread = Sampler(recorder, cfg.usage_interval_s)
+            thread.start()          # raises at the box's process limit
+            sampler = thread        # only a started thread can be joined
+        except Exception:
+            logging.error("usage sampling is not running", exc_info=True)
     try:
         runner.run_forever()
     finally:

@@ -371,9 +371,18 @@ def test_usage_defaults_and_values(tmp_path):
     ("usage_interval_s", '"nan"'),
     ("usage_interval_s", "inf"),    # Event.wait(inf) raises in the thread
     ("usage_interval_s", '"soon"'),
+    ("usage_interval_s", "86401"),
+    ("usage_interval_s", "1e300"),  # finite, but Event.wait overflows
     ("usage_keep_days", "0"),
     ("usage_keep_days", '"many"'),
+    ("usage_keep_days", "inf"),
 ])
 def test_usage_rejects_bad_values(tmp_path, key, value):
     with pytest.raises(ConfigError, match=key):
         load_config(_write(tmp_path, f'[queue]\nroot="/q"\n{key}={value}\n'))
+
+
+def test_usage_interval_of_one_day_is_accepted(tmp_path):
+    cfg = load_config(_write(
+        tmp_path, '[queue]\nroot="/q"\nusage_interval_s=86400\n'))
+    assert cfg.usage_interval_s == 86400.0

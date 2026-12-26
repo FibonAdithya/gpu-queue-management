@@ -405,12 +405,13 @@ class Runner:
                 kill_job(active.running)
             except Exception as e:
                 log.warning("shutdown: could not kill %s: %s", job_id, e)
-            self.recorder.run_ended(job_id, "stopped", None)
+            killed_at = time.time()
             try:
                 self._release_card(active)
             except Exception as e:
                 log.error("shutdown: could not release the card after %s: %s",
                           job_id, e)
+            self.recorder.run_ended(job_id, "stopped", None, at=killed_at)
             try:
                 self._remove_worktree(active)
                 spec = active.running.spec
